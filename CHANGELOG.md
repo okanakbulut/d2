@@ -1,3 +1,9 @@
+## v0.11.0 (2026-12-03)
+
+### Feat
+
+- add JsonStruct, the base for a Struct stored as one JSONB column
+
 ## v0.10.0 (2026-09-22)
 
 ## v0.9.0 (2026-09-07)

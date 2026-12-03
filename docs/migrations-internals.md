@@ -184,6 +184,33 @@ Python-to-SQL type mapping:
 | `bytes` | `BYTEA` |
 | str-based enum (`StrEnum`, `class X(str, Enum)`) | `TEXT` |
 | int-based enum (`IntEnum`) | `INTEGER` |
+| a `JsonStruct` subclass, or a union of them (`A \| B`) | `JSONB` |
+| a `type X = ...` alias of either | `JSONB` |
+
+`d2.JsonStruct` is the base for a Struct stored as one JSONB column. Every subclass is
+tagged under a shared `type` field -- by its class name, or by the `tag=` it names -- so a
+union of subclasses keeps every member as the field's `python_type` and a row reads back
+as whichever member its tag names:
+
+```python
+from d2 import Field, JsonStruct, Table
+
+class Circle(JsonStruct):              # stored as {"type": "Circle", ...}
+    radius: float
+
+class Square(JsonStruct, tag="square"):  # stored as {"type": "square", ...}
+    side: float
+
+type Shape = Circle | Square
+
+class Drawings(Table):
+    shape: Field[Shape]
+```
+
+Two members sharing a tag fail where the model is declared, not on the first read. A plain
+`msgspec.Struct`, `JsonStruct` itself, and a `type` alias of anything else
+(`type Amount = Decimal`, `type Ids = list[int]`) are refused rather than guessed at.
+Encoding the value to JSONB is left to the connection's jsonb codec, as for `dict`.
 
 Any other type raises `TypeError` with the offending `table.column` in the message.
 

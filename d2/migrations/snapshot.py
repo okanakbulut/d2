@@ -8,11 +8,12 @@ target)` is stable when nothing changed.
 import enum
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Protocol, cast, get_origin
+from typing import Any, Protocol, TypeAliasType, cast, get_origin
 from uuid import UUID
 
 import pypika
 
+from ..model import is_json_struct, names_a_struct
 from .naming import auto_fk_name, auto_index_name, auto_unique_name
 from .operations import CreateTable
 from .state import (
@@ -87,6 +88,15 @@ PY_TO_SQL: dict[type, str] = {
 
 
 def sql_type_for(python_type: Any) -> str:
+    # A JsonStruct, a union of them, or a `type` alias of either is one JSONB column.
+    # Any other Struct, and an alias of anything else, is refused rather than guessed at.
+    if is_json_struct(python_type):
+        return "JSONB"
+    if isinstance(python_type, TypeAliasType) or names_a_struct(python_type):
+        raise TypeError(
+            f"{python_type!r} is not a column type: a Struct column must be a JsonStruct subclass, "
+            "a union of them, or a `type` alias of either"
+        )
     # Generic aliases like `dict[str, Any]` aren't hashable into our type-keyed
     # table directly; strip to the origin (`dict`) for lookup.
     lookup = get_origin(python_type) or python_type

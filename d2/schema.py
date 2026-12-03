@@ -14,7 +14,7 @@ import pypika.terms
 from pypika.utils import format_alias_sql, format_quotes
 
 from .filter import Filter, AnyFilter
-from .model import FieldDef, TableMeta, INFER
+from .model import FieldDef, TableMeta, INFER, is_json_struct
 from .dialect import Dialect, PostgresDialect
 from .query import InsertQuery, UpdateQuery, DeleteQuery, JoinClause
 
@@ -465,7 +465,16 @@ def _parse_fields(model: type) -> list[tuple[str, type, FieldDef, type[Field[Any
                 union_args = [a for a in typing.get_args(inner) if a is not type(None)]
                 if len(union_args) != len(typing.get_args(inner)):
                     nullable = True
-                inner = union_args[0] if union_args else type(None)
+                kept = cast(Any, typing.Union[*union_args]) if len(union_args) > 1 else None
+                if kept is not None and is_json_struct(kept):
+                    # A union of JsonStructs is one JSONB column: keep every member.
+                    inner = kept
+                else:
+                    inner = union_args[0] if union_args else type(None)
+            if is_json_struct(inner):
+                # msgspec refuses a union whose members share a tag only when it first
+                # decodes one; ask it now, so the model fails where it is declared.
+                msgspec.json.Decoder(inner)
             python_type: type = inner
             field_cls: type[Field[Any]] = cast("type[Field[Any]]", origin)
         elif isinstance(hint, type) and issubclass(hint, Field):

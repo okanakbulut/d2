@@ -5,11 +5,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
+import msgspec
 import pytest
 
 from d2 import db
 from d2.migrations.snapshot import models_to_schema_state
 from d2.model import TableMeta, field
+from d2.model import JsonStruct
 from d2.schema import Field, PrimaryKey, Table, View
 
 
@@ -197,3 +199,81 @@ class TestSnapshotExtensionsAndSchemas:
 
         state = models_to_schema_state([SnapNoSchema])
         assert state.tables["snap_no_schema"].schema is None
+
+
+
+class _Circle(JsonStruct):
+    radius: float
+
+
+class _Square(JsonStruct, tag="square"):
+    side: float
+
+
+class _Plain(msgspec.Struct):
+    x: int
+
+
+type _Extra = _Circle | _Square
+type _OneStruct = _Circle
+type _Amount = Decimal
+type _Mixed = _Circle | int
+type _Ids = list[int]
+type _PlainAlias = _Plain
+
+
+class TestJsonStructColumns:
+    """A JsonStruct, a union of them, or a `type` alias of either is one JSONB column."""
+
+    def test_a_union_of_json_structs_is_jsonb_and_keeps_every_member(self):
+        class SnapStructUnion(Table):
+            extra: Field[_Circle | _Square]
+            maybe: Field[_Circle | _Square | None]
+
+        cols = models_to_schema_state([SnapStructUnion]).tables["snap_struct_union"].columns
+        assert (cols["extra"].type, cols["extra"].nullable) == ("JSONB", False)
+        assert (cols["maybe"].type, cols["maybe"].nullable) == ("JSONB", True)
+        assert SnapStructUnion.extra.python_type == _Circle | _Square
+        assert SnapStructUnion.maybe.python_type == _Circle | _Square
+
+    def test_a_single_json_struct_is_jsonb(self):
+        class SnapOneStruct(Table):
+            extra: Field[_Circle]
+
+        assert models_to_schema_state([SnapOneStruct]).tables["snap_one_struct"].columns["extra"].type == "JSONB"
+
+    def test_a_type_alias_of_json_structs_is_jsonb(self):
+        class SnapStructAlias(Table):
+            extra: Field[_Extra]
+            one: Field[_OneStruct]
+            maybe: Field[_Extra | None]
+
+        cols = models_to_schema_state([SnapStructAlias]).tables["snap_struct_alias"].columns
+        assert cols["extra"].type == "JSONB"
+        assert cols["one"].type == "JSONB"
+        assert (cols["maybe"].type, cols["maybe"].nullable) == ("JSONB", True)
+
+    @pytest.mark.parametrize(
+        "column",
+        [_Amount, _Mixed, _Ids, _PlainAlias, _Plain, JsonStruct],
+        ids=["alias-primitive", "alias-mixed", "alias-list", "alias-plain-struct", "plain-struct", "base-itself"],
+    )
+    def test_anything_but_json_structs_is_refused(self, column: object):
+        class SnapBadColumn(Table):
+            extra: Field[column]  # pyright: ignore[reportInvalidTypeForm]
+
+        with pytest.raises(TypeError, match="JsonStruct"):
+            models_to_schema_state([SnapBadColumn])
+
+    def test_a_union_whose_members_share_a_tag_cannot_be_declared(self):
+        class _Twin(JsonStruct, tag="square"):
+            other: str
+
+        with pytest.raises(TypeError, match="unique `tag`"):
+
+            class SnapTwinTags(Table):  # pyright: ignore[reportUnusedClass]
+                extra: Field[_Square | _Twin]
+
+    def test_a_json_struct_is_tagged_by_its_class_name_unless_it_names_one(self):
+        assert msgspec.json.encode(_Circle(1.0)) == b'{"type":"_Circle","radius":1.0}'
+        assert msgspec.json.encode(_Square(2.0)) == b'{"type":"square","side":2.0}'

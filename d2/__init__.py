@@ -1,7 +1,7 @@
 from . import db
 from .connection import AsyncConnection, AsyncpgDriver
 from .driver import Driver
-from .model import FieldDef, TableMeta, field
+from .model import FieldDef, JsonStruct, TableMeta, field
 from .schema import (
     Field,
     Column,
@@ -25,6 +25,7 @@ __all__ = [
     "Driver",
     "field",
     "FieldDef",
+    "JsonStruct",
     "TableMeta",
     "Field",
     "Column",

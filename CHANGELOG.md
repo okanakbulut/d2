@@ -1,3 +1,9 @@
+## v0.12.0 (2026-12-07)
+
+### Feat
+
+- expression builder covering every query shape an application writes
+
 ## v0.11.0 (2026-12-03)
 
 ### Feat

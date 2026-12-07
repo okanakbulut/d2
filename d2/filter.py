@@ -1,122 +1,119 @@
-
-from typing import TYPE_CHECKING, Any
-
-import msgspec
+from typing import Any
 
 import pypika.terms
+from pypika.enums import Boolean
 
-if TYPE_CHECKING:
-    from .schema import Field
+from .expr import Expr, term_of
 
 
-class Filter(msgspec.Struct, frozen=True):
-    field: "Field[Any]"
+class _Infix(pypika.terms.Criterion):
+    """``left <op> right``, for operators pypika has no criterion for."""
+
+    def __init__(self, left: Any, op: str, right: Any) -> None:
+        super().__init__(alias=None)
+        self.left, self.op, self.right = left, op, right
+
+    def get_sql(self, **kwargs: Any) -> str:
+        return f"{self.left.get_sql(**kwargs)}{self.op}{self.right.get_sql(**kwargs)}"
+
+
+class Filter(Expr[bool], frozen=True, eq=False):
+    """A predicate: ``field <op> value``. Either side may be an expression."""
+
+    field: Expr[Any]
     value: Any
     op: str = "eq"
 
-    def __and__(self, other: "Filter | CompoundFilter") -> "CompoundFilter":
-        return CompoundFilter(left=self, right=other, op="and")
+    @property
+    def python_type(self) -> Any:
+        return bool
 
-    def __or__(self, other: "Filter | CompoundFilter") -> "CompoundFilter":
-        return CompoundFilter(left=self, right=other, op="or")
+    def to_term(self, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
+        col = self.field.to_term(params, dialect)
+        op = self.op
 
-    def to_pypika(self, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
-        from .query import ScalarSubquery
-
-        col = self.field.pika_field
-
-        if isinstance(self.value, ScalarSubquery):
-            inner_pika = self.value.inner.as_pypika(params, dialect)
-            ops = {
-                "eq": col == inner_pika,
-                "ne": col != inner_pika,
-                "lt": col < inner_pika,
-                "lte": col <= inner_pika,
-                "gt": col > inner_pika,
-                "gte": col >= inner_pika,
-            }
-            if self.op not in ops:
-                raise ValueError(f"op {self.op!r} not supported with scalar subquery")
-            return ops[self.op]
-
-        if self.op == "col_eq":
-            return col == self.value.pika_field
-
-        if self.op == "eq":
-            params.append(self.value)
-            return col == pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "ne":
-            params.append(self.value)
-            return col != pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "lt":
-            params.append(self.value)
-            return col < pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "lte":
-            params.append(self.value)
-            return col <= pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "gt":
-            params.append(self.value)
-            return col > pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "gte":
-            params.append(self.value)
-            return col >= pypika.terms.Parameter(dialect.placeholder(len(params)))
-
-        if self.op == "like":
-            params.append(self.value)
-            return col.like(pypika.terms.Parameter(dialect.placeholder(len(params))))
-
-        if self.op == "ilike":
-            params.append(self.value)
-            return col.ilike(pypika.terms.Parameter(dialect.placeholder(len(params))))
-
-        if self.op == "null":
+        if op == "null":
             return col.isnull()
-
-        if self.op == "notnull":
+        if op == "notnull":
             return col.isnotnull()
-
-        if self.op == "between":
+        if op == "between":
             lo, hi = self.value
-            params.append(lo)
-            lo_param = pypika.terms.Parameter(dialect.placeholder(len(params)))
-            params.append(hi)
-            hi_param = pypika.terms.Parameter(dialect.placeholder(len(params)))
-            return col.between(lo_param, hi_param)
+            return col.between(term_of(lo, params, dialect), term_of(hi, params, dialect))
+        if op in ("in", "notin"):
+            return self._membership(col, params, dialect)
 
-        if self.op in ("in", "notin"):
-            placeholders: list[pypika.terms.Term] = []
-            for v in self.value:
-                params.append(v)
-                placeholders.append(pypika.terms.Parameter(dialect.placeholder(len(params))))
-            if self.op == "in":
-                return col.isin(placeholders)
-            return col.notin(placeholders)
+        value = self._value_term(params, dialect)
+        if op in ("eq", "col_eq"):
+            return col == value
+        if op == "ne":
+            return col != value
+        if op == "lt":
+            return col < value
+        if op == "lte":
+            return col <= value
+        if op == "gt":
+            return col > value
+        if op == "gte":
+            return col >= value
+        if op == "like":
+            return col.like(value)
+        if op.startswith("like escape "):
+            escape = op.removeprefix("like escape ").replace("'", "''")
+            return _Infix(col, " LIKE ", _Infix(value, " ESCAPE ", pypika.terms.ValueWrapper(escape)))
+        if op == "ilike":
+            return col.ilike(value)
+        if op == "distinct":
+            return _Infix(col, " IS DISTINCT FROM ", value)
+        if op == "notdistinct":
+            return _Infix(col, " IS NOT DISTINCT FROM ", value)
+        raise ValueError(f"unknown filter op: {op!r}")
 
-        raise ValueError(f"unknown filter op: {self.op!r}")
+    def _membership(self, col: Any, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
+        value: Any = self.value
+        if hasattr(value, "as_pypika"):
+            sub = value.as_pypika(params, dialect)
+            return col.isin(sub) if self.op == "in" else col.notin(sub)
+        array = self._value_term(params, dialect)
+        if self.op == "in":
+            return col == pypika.terms.Function("ANY", array)
+        return col != pypika.terms.Function("ALL", array)
+
+    def _value_term(self, params: list[Any], dialect: Any) -> Any:
+        value: Any = self.value
+        if isinstance(value, Expr):
+            return value.to_term(params, dialect)
+        params.append(value)
+        return pypika.terms.Parameter(dialect.placeholder(len(params)))
 
 
-class CompoundFilter(msgspec.Struct, frozen=True):
-    left: "Filter | CompoundFilter"
-    right: "Filter | CompoundFilter"
+class CompoundFilter(Expr[bool], frozen=True, eq=False):
+    """``left AND right`` / ``left OR right`` over any two boolean expressions."""
+
+    left: Expr[Any]
+    right: Expr[Any]
     op: str  # "and" | "or"
 
-    def __and__(self, other: "Filter | CompoundFilter") -> "CompoundFilter":
-        return CompoundFilter(left=self, right=other, op="and")
+    @property
+    def python_type(self) -> Any:
+        return bool
 
-    def __or__(self, other: "Filter | CompoundFilter") -> "CompoundFilter":
-        return CompoundFilter(left=self, right=other, op="or")
-
-    def to_pypika(self, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
-        l = self.left.to_pypika(params, dialect)
-        r = self.right.to_pypika(params, dialect)
-        if self.op == "and":
-            return l & r
-        return l | r
+    def to_term(self, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
+        left = self.left.to_term(params, dialect)
+        right = self.right.to_term(params, dialect)
+        return pypika.terms.ComplexCriterion(Boolean.and_ if self.op == "and" else Boolean.or_, left, right)
 
 
-AnyFilter = Filter | CompoundFilter
+class Not(Expr[bool], frozen=True, eq=False):
+    """``NOT inner``."""
+
+    inner: Expr[Any]
+
+    @property
+    def python_type(self) -> Any:
+        return bool
+
+    def to_term(self, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
+        return pypika.terms.Not(self.inner.to_term(params, dialect))
+
+
+AnyFilter = Expr[bool]

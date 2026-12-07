@@ -94,12 +94,22 @@ Combine filters with `&` (AND) and `|` (OR):
 | `field >= value` | `field >= $n` |
 | `field == other_field` | `field = other_field` (column-to-column) |
 | `field.like(pat)` | `field LIKE $n` |
+| `field.like(pat, escape="\\")` | `field LIKE $n ESCAPE '\'` |
 | `field.ilike(pat)` | `field ILIKE $n` |
 | `field.isnull()` | `field IS NULL` |
 | `field.isnotnull()` | `field IS NOT NULL` |
 | `field.between(lo, hi)` | `field BETWEEN $n AND $m` |
-| `field.isin([...])` | `field IN ($1, $2, ...)` |
-| `field.notin([...])` | `field NOT IN ($1, $2, ...)` |
+| `field.isin([...])` | `field = ANY($n)`: the list is one array parameter |
+| `field.notin([...])` | `field <> ALL($n)` |
+| `field.isin(array_expr)` | `field = ANY(array_expr)` |
+| `field.isin(query)` / `field.notin(query)` | `field IN (SELECT ...)` / `field NOT IN (SELECT ...)` |
+| `field.is_distinct_from(x)` | `field IS DISTINCT FROM x` |
+| `field.is_not_distinct_from(x)` | `field IS NOT DISTINCT FROM x` |
+| `query.exists()` | `EXISTS (SELECT 1 ...)` |
+| `~cond` | `NOT cond` |
+| `a & b` / `a \| b` | `a AND b` / `a OR b` |
+
+Any boolean expression filters: a comparison, a `bool` field, `query.exists()`, or a combination of them.
 
 ```python
 >>> User.select(User.id).where(User.email.isnull()).build()
@@ -109,7 +119,14 @@ Combine filters with `&` (AND) and `|` (OR):
 ('SELECT "user"."id" FROM "public"."user" WHERE "user"."id" BETWEEN $1 AND $2', (10, 20))
 
 >>> User.select(User.id).where(User.id.isin([1, 2, 3])).build()
-('SELECT "user"."id" FROM "public"."user" WHERE "user"."id" IN ($1,$2,$3)', (1, 2, 3))
+('SELECT "user"."id" FROM "public"."user" WHERE "user"."id"=ANY($1)', ([1, 2, 3],))
+
+>>> wrote = Post.where(Post.user_id == User.id).exists()
+>>> User.select(User.id).where(~wrote).build()
+('SELECT "user"."id" FROM "public"."user" WHERE NOT EXISTS (SELECT 1 FROM "public"."post" WHERE "user"."id"="post"."user_id")', ())
+
+>>> User.where(User.email == "a@b.c").exists().build()
+('SELECT EXISTS (SELECT 1 FROM "public"."user" WHERE "user"."email"=$1)', ('a@b.c',))
 
 >>> User.select(User.id).where(User.name.like("Al%")).build()
 ('SELECT "user"."id" FROM "public"."user" WHERE "user"."name" LIKE $1', ('Al%',))
@@ -242,7 +259,7 @@ Build the subquery, call `.aliased()` to wrap it as a named subquery, then join:
 
 ## Aggregation
 
-Field aggregation methods return a new `Field` that can be selected or used in `having`:
+Field aggregation methods return a new expression that can be selected or used in `having`:
 
 | Method | SQL |
 |--------|-----|
@@ -252,7 +269,6 @@ Field aggregation methods return a new `Field` that can be selected or used in `
 | `field.min()` | `MIN(field)` |
 | `field.max()` | `MAX(field)` |
 | `field.avg()` | `AVG(field)` |
-| `field.coalesce(default)` | `COALESCE(field, $n)` |
 
 Always `.aliased("name")` an aggregate so the result has a predictable column name:
 
@@ -315,17 +331,53 @@ Set operations support `.order_by()`, `.limit()`, and `.offset()` applied after 
 
 ---
 
-## cast
+## Expressions
+
+Every field is an `Expr`, and every method below returns one. An expression goes wherever a value does:
+the select list, `where`, `order_by`, `group_by`, insert values, update `SET`, upsert `do_update` and
+`returning`. A plain Python value next to one is bound as a parameter.
+
+| Method | SQL |
+|--------|-----|
+| `e.coalesce(*others)` | `COALESCE(e, ...)` |
+| `e.lower()` / `e.upper()` / `e.length()` | `LOWER(e)` / `UPPER(e)` / `LENGTH(e)` |
+| `e.substr(start, length=None)` | `SUBSTR(e, $n, $m)` |
+| `e.greatest(*others)` / `e.least(*others)` | `GREATEST(...)` / `LEAST(...)` |
+| `e.concat(*others)` | `e \|\| ...` |
+| `e.cast(int)` / `e.cast("TEXT")` | `CAST(e AS BIGINT)` / `CAST(e AS TEXT)` |
+| `e + x`, `-`, `*`, `/` | arithmetic |
+| `Value(x)` | `CAST($n AS <type of x>)` |
+| `Clock.now()` / `Clock.today()` / `Clock.wall()` | `NOW()` / `CURRENT_DATE` / `CLOCK_TIMESTAMP()` |
+| `Case.when(cond, x).when(...).otherwise(y)` | `CASE WHEN ... THEN ... ELSE ... END` |
+| `query.as_scalar()` | `(SELECT ...)` |
+| `query.count()` | `SELECT COUNT(*) ...` |
 
 ```python
+>>> User.select(User.bio.coalesce(User.name, "anonymous").aliased("about")).build()
+('SELECT COALESCE("user"."bio","user"."name",$1) "about" FROM "public"."user"', ('anonymous',))
+
+>>> User.select(User.id).where(User.email.lower() == "a@b.c").build()
+('SELECT "user"."id" FROM "public"."user" WHERE LOWER("user"."email")=$1', ('a@b.c',))
+
+>>> User.select(User.id).order_by(User.name.lower().desc()).build()
+('SELECT "user"."id" FROM "public"."user" ORDER BY LOWER("user"."name") DESC', ())
+
+```
+
+### cast
+
+A Python type picks the SQL type and types the result; a string is passed through as written.
+
+```python
+>>> User.select(User.id.cast(str).aliased("id_text")).build()
+('SELECT CAST("user"."id" AS TEXT) "id_text" FROM "public"."user"', ())
+
 >>> User.select(User.id.cast("TEXT").aliased("id_text")).build()
 ('SELECT CAST("user"."id" AS TEXT) "id_text" FROM "public"."user"', ())
 
 ```
 
----
-
-## Arithmetic on fields
+### Arithmetic
 
 ```python
 >>> Product.select((Product.price + Product.tax).aliased("total")).build()
@@ -336,4 +388,32 @@ Set operations support `.order_by()`, `.limit()`, and `.offset()` applied after 
 
 ```
 
-Supported operators: `+`, `-`, `*`, `/`. The right-hand side may be a literal or another `Field`.
+The right-hand side may be a literal or any expression. A `timedelta` binds as an interval:
+
+```python
+>>> from datetime import timedelta
+>>> from d2 import Clock
+>>> User.select((Clock.now() + timedelta(days=1)).aliased("tomorrow")).build()
+('SELECT NOW()+CAST($1 AS INTERVAL) "tomorrow" FROM "public"."user"', (datetime.timedelta(days=1),))
+
+```
+
+### Values, CASE and scalar subqueries
+
+```python
+>>> from d2 import Case, Value
+>>> User.select(User.id, Value(True).aliased("active")).build()
+('SELECT "user"."id",CAST($1 AS BOOLEAN) "active" FROM "public"."user"', (True,))
+
+>>> size = Case.when(Product.price >= 100, "large").otherwise("small")
+>>> Product.select(size.aliased("size")).build()
+('SELECT CASE WHEN "product"."price">=$1 THEN $2 ELSE $3 END "size" FROM "public"."product"', (100, 'large', 'small'))
+
+>>> posts = Post.select(Post.id.count()).where(User.id == Post.user_id).as_scalar()
+>>> User.select(User.id, posts.aliased("posts")).build()
+('SELECT "user"."id",(SELECT COUNT("post"."id") FROM "public"."post" WHERE "user"."id"="post"."user_id") "posts" FROM "public"."user"', ())
+
+>>> User.where(User.bio.isnull()).count().build()
+('SELECT COUNT(*) FROM "public"."user" WHERE "user"."bio" IS NULL', ())
+
+```

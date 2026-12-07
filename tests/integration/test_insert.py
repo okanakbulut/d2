@@ -42,7 +42,7 @@ async def test_insert_bulk(pg_conn: Any) -> None:
     await pg_conn.execute("DELETE FROM public.accounts")
 
     conn = AsyncConnection(pg_conn)
-    await conn.execute_many(Accounts.insert([
+    await conn.execute(Accounts.insert([
         {"name": "Alice", "email": "alice@example.com", "score": 10},
         {"name": "Bob",   "email": "bob@example.com",   "score": 20},
     ]))

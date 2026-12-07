@@ -63,13 +63,13 @@ async def test_upsert_bulk_do_update(pg_conn: Any) -> None:
 
     conn = AsyncConnection(pg_conn)
     # Insert initial rows
-    await conn.execute_many(Accounts.insert([
+    await conn.execute(Accounts.insert([
         {"name": "Alice", "email": "alice@example.com", "score": 10},
         {"name": "Bob",   "email": "bob@example.com",   "score": 20},
     ]))
 
     # Bulk upsert — both rows conflict; names should be updated
-    await conn.execute_many(
+    await conn.execute(
         Accounts.insert([
             {"name": "Alicia", "email": "alice@example.com", "score": 10},
             {"name": "Bobby",  "email": "bob@example.com",   "score": 20},

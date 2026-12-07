@@ -311,15 +311,15 @@ class TestStringPredicates:
 # ---------------------------------------------------------------------------
 
 class TestListPredicates:
-    def test_isin_renders_in(self):
+    def test_isin_binds_one_array(self):
         sql, params = Users.select(Users.id).where(Users.id.isin([1, 2, 3])).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" IN ($1,$2,$3)'
-        assert params == (1, 2, 3)
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id"=ANY($1)'
+        assert params == ([1, 2, 3],)
 
-    def test_notin_renders_not_in(self):
+    def test_notin_binds_one_array(self):
         sql, params = Users.select(Users.id).where(Users.id.notin([4, 5])).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" NOT IN ($1,$2)'
-        assert params == (4, 5)
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id"<>ALL($1)'
+        assert params == ([4, 5],)
 
 
 # ---------------------------------------------------------------------------
@@ -397,10 +397,10 @@ class TestArithmeticOperators:
         assert sql == 'SELECT "users"."age"+"users"."id" FROM "public"."users"'
         assert params == ()
 
-    def test_arithmetic_returns_field(self):
-        from d2.schema import Field
+    def test_arithmetic_returns_an_expression(self):
+        from d2 import Expr
         expr = Users.age + 1
-        assert isinstance(expr, Field)
+        assert isinstance(expr, Expr)
 
 
 # ---------------------------------------------------------------------------
@@ -476,14 +476,14 @@ class TestInsertSingleRow:
 # ---------------------------------------------------------------------------
 
 class TestInsertMultiRow:
-    def test_insert_many_builds_sql_and_param_list(self):
+    def test_insert_many_binds_one_array_per_column(self):
         q = Users.insert([
             {"name": "Alice", "email": "a@x.com"},
             {"name": "Bob",   "email": "b@x.com"},
         ])
         sql, params = q.build()
-        assert sql == 'INSERT INTO "public"."users" ("name","email") VALUES ($1,$2)'
-        assert params == [("Alice", "a@x.com"), ("Bob", "b@x.com")]
+        assert sql == 'INSERT INTO "public"."users" ("name","email") SELECT * FROM unnest(CAST($1 AS TEXT[]),CAST($2 AS TEXT[]))'
+        assert params == (["Alice", "Bob"], ["a@x.com", "b@x.com"])
 
 
 

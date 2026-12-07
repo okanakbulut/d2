@@ -1,5 +1,7 @@
+import contextlib
 import json
 import typing
+from collections.abc import AsyncGenerator, Callable
 from typing import Any, TypeVar, overload
 
 import msgspec
@@ -58,12 +60,61 @@ class AsyncConnection:
         sql, params = qb.build(self._dialect)
         return await self._conn.execute(sql, *params)
 
-    async def execute_many(self, qb: AnyQuery) -> Any:
-        sql, params = qb.build(self._dialect)
-        return await self._conn.executemany(sql, params)
-
     def transaction(self) -> Any:
         return self._conn.transaction()
+
+    async def close(self) -> None:
+        await self._conn.close()
+
+    # -- session --------------------------------------------------------------
+
+    async def notify(self, channel: str, payload: str = "") -> None:
+        """``pg_notify``: wake whoever :meth:`listen` s on ``channel`` -- at commit, inside a transaction."""
+        await self._conn.execute("SELECT PG_NOTIFY($1,$2)", channel, payload)
+
+    @contextlib.asynccontextmanager
+    async def listen(self, channel: str, callback: Callable[[str], object]) -> AsyncGenerator[None]:
+        """Call ``callback(payload)`` for each notification on ``channel`` until the block ends.
+
+        A listening connection should do nothing else: hold one apart from the pool.
+        """
+
+        def received(_conn: Any, _pid: int, _channel: str, payload: str) -> None:
+            callback(payload)
+
+        await self._conn.add_listener(channel, received)
+        try:
+            yield
+        finally:
+            await self._conn.remove_listener(channel, received)
+
+    async def advisory_xact_lock(self, key: str | int) -> None:
+        """Wait for, then hold until the transaction ends, the lock named ``key`` (a string is hashed)."""
+        if isinstance(key, str):
+            await self._conn.execute("SELECT PG_ADVISORY_XACT_LOCK(HASHTEXT($1))", key)
+        else:
+            await self._conn.execute("SELECT PG_ADVISORY_XACT_LOCK($1::BIGINT)", key)
+
+    async def setting(self, name: str) -> str:
+        """A run-time setting's current value, as ``SHOW`` reads it."""
+        return await self._conn.fetchval("SELECT CURRENT_SETTING($1)", name)
+
+    async def transaction_id(self) -> int | None:
+        """This transaction's id, or None before it has written anything."""
+        return await self._conn.fetchval("SELECT PG_CURRENT_XACT_ID_IF_ASSIGNED()::TEXT::BIGINT")
+
+    async def table_exists(self, name: str) -> bool:
+        """Whether ``name`` (``schema.table``, or a name the search path finds) is a table or view."""
+        return await self._conn.fetchval("SELECT TO_REGCLASS($1) IS NOT NULL", name)
+
+    async def tables(self, *, exclude_schemas: tuple[str, ...] = ("pg_catalog", "information_schema")) -> list[str]:
+        """Every table as ``schema.table``, outside ``exclude_schemas``."""
+        rows = await self._conn.fetch(
+            "SELECT schemaname||'.'||tablename AS name FROM pg_tables "
+            "WHERE NOT (schemaname = ANY($1::TEXT[])) ORDER BY 1",
+            list(exclude_schemas),
+        )
+        return [r["name"] for r in rows]
 
     async def raw_execute(self, sql: str, *args: Any) -> Any:
         return await self._conn.execute(sql, *args)

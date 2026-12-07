@@ -3,20 +3,22 @@ import re
 import types
 import typing
 from enum import Enum
-from typing import Any, ClassVar, Generic, Self, TypeVar, cast, overload
+from typing import Any, ClassVar, Self, TypeVar, cast, overload
 
 import msgspec
 import pypika
-import pypika.analytics
-import pypika.enums
 import pypika.functions
+import pypika.queries
 import pypika.terms
 from pypika.utils import format_alias_sql, format_quotes
 
+from .expr import Expr, Rows, RowJson, Sorted
 from .filter import Filter, AnyFilter
 from .model import FieldDef, TableMeta, INFER, is_json_struct
 from .dialect import Dialect, PostgresDialect
-from .query import InsertQuery, UpdateQuery, DeleteQuery, JoinClause
+if typing.TYPE_CHECKING:
+    from .admin import Sequence
+from .query import Exists, InsertQuery, UpdateQuery, DeleteQuery, JoinClause, ScalarSubquery
 
 
 class JsonMode(str, Enum):
@@ -31,6 +33,8 @@ _QUERY_STATE_KEYS: tuple[str, ...] = (
     "__row_limit__",
     "__row_offset__",
     "__is_distinct__",
+    "__distinct_on__",
+    "__lock__",
     "__joins__",
     "__group_bys__",
     "__havings__",
@@ -52,6 +56,8 @@ _DEFAULTS: dict[str, Any] = {
     "__row_limit__": None,
     "__row_offset__": None,
     "__is_distinct__": False,
+    "__distinct_on__": (),
+    "__lock__": "",
     "__joins__": (),
     "__group_bys__": (),
     "__havings__": (),
@@ -92,7 +98,7 @@ T = TypeVar("T")
 _U = TypeVar("_U")  # function-scoped, for the factory staticmethods below
 
 
-class Field(msgspec.Struct, Generic[T], frozen=True, eq=False):
+class Field(Expr[T], frozen=True, eq=False):
     """A column proxy: carries a column's identity and builds expressions from it.
 
     One of these is resident for every column of every entity for the life of
@@ -103,7 +109,7 @@ class Field(msgspec.Struct, Generic[T], frozen=True, eq=False):
     """
 
     column_name: str
-    python_type: type[T]
+    python_type: type[T]  # pyright: ignore[reportIncompatibleMethodOverride]
     field_def: FieldDef
     pika_field: pypika.Field
 
@@ -115,58 +121,13 @@ class Field(msgspec.Struct, Generic[T], frozen=True, eq=False):
         return self
 
     def __eq__(self, other: Any) -> Any:
-        from .filter import Filter
         if isinstance(other, Field):
             return Filter(field=self, value=other, op="col_eq")
         return Filter(field=self, value=other)
 
-    def __ne__(self, other: Any) -> Any:
-        from .filter import Filter
-        return Filter(field=self, value=other, op="ne")
-
-    def __lt__(self, other: Any) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=other, op="lt")
-
-    def __le__(self, other: Any) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=other, op="lte")
-
-    def __gt__(self, other: Any) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=other, op="gt")
-
-    def __ge__(self, other: Any) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=other, op="gte")
-
-    def like(self, pattern: str) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=pattern, op="like")
-
-    def ilike(self, pattern: str) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=pattern, op="ilike")
-
-    def isin(self, values: list[Any]) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=tuple(values), op="in")
-
-    def notin(self, values: list[Any]) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=tuple(values), op="notin")
-
-    def isnull(self) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=None, op="null")
-
-    def isnotnull(self) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=None, op="notnull")
-
-    def between(self, lo: Any, hi: Any) -> Filter:
-        from .filter import Filter
-        return Filter(field=self, value=(lo, hi), op="between")
+    @property
+    def output_name(self) -> str:
+        return getattr(self.pika_field, "alias", None) or self.column_name
 
     def aliased(self, alias: str) -> "Field[T]":
         return Field(
@@ -192,80 +153,20 @@ class Field(msgspec.Struct, Generic[T], frozen=True, eq=False):
     def avg(self) -> "Field[float]":
         return _AggField.of(float, pypika.functions.Avg(self.pika_field))
 
-    def coalesce(self, default: Any) -> "Field[T]":
-        return _CoalesceField.of(self, default)
-
-    def cast(self, sql_type: str) -> "Field[Any]":
-        return _AggField.of(type(None), pypika.functions.Cast(self.pika_field, sql_type))
-
-    def to_column(self, params: list[Any], dialect: Any) -> Any:
+    def to_term(self, params: list[Any], dialect: Any) -> Any:
         return self.pika_field
 
-    def desc(self) -> "_SortedField[T]":
-        return _SortedField.of(self, True)
+    def sequence(self) -> "Sequence":
+        """The sequence behind this serial column."""
+        from .admin import Sequence
 
-    def asc(self) -> "_SortedField[T]":
-        return _SortedField.of(self, False)
-
-    def over(self, *partition_by: "Field[Any]") -> "WindowSpec":
-        return WindowSpec(pypika.analytics.RowNumber(), partition_by, ())
-
-    def __add__(self, other: Any) -> "Field[Any]":
-        return _ArithField.of(self, "+", other)
-
-    def __sub__(self, other: Any) -> "Field[Any]":
-        return _ArithField.of(self, "-", other)
-
-    def __mul__(self, other: Any) -> "Field[Any]":
-        return _ArithField.of(self, "*", other)
-
-    def __truediv__(self, other: Any) -> "Field[Any]":
-        return _ArithField.of(self, "/", other)
+        return Sequence(self)
 
     def __hash__(self) -> int:
         return hash(self.column_name)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.column_name!r})"
-
-
-class _ArithField(Field[Any], frozen=True, eq=False):
-    # Defaulted so that `type(proxy)(...four base args...)` still builds one.
-    # _left is held as Any: Field defines __get__, so a Field-typed attribute
-    # reads back as T to a type checker rather than as the Field itself.
-    _left: Any = None
-    _op: str = ""
-    _right: Any = None
-    _alias: str | None = None
-
-    @staticmethod
-    def of(left: Field[Any], op: str, right: Any, alias: str | None = None) -> "_ArithField":
-        return _ArithField(
-            left.column_name, left.python_type, left.field_def, left.pika_field,
-            left, op, right, alias,
-        )
-
-    def aliased(self, alias: str) -> "Field[Any]":
-        left: Field[Any] = self._left
-        return _ArithField.of(left, self._op, self._right, alias)
-
-    def to_column(self, params: list[Any], dialect: Any) -> Any:
-        left: Field[Any] = self._left
-        left_term = left.to_column(params, dialect)
-        right = self._right
-        op = self._op
-        if isinstance(right, Field):
-            right_term = right.pika_field
-        else:
-            params.append(right)
-            right_term = pypika.terms.Parameter(dialect.placeholder(len(params)))
-        ops: dict[str, Any] = {"+": left_term + right_term, "-": left_term - right_term,
-                               "*": left_term * right_term, "/": left_term / right_term}
-        result = ops[op]
-        if self._alias:
-            return result.as_(self._alias)
-        return result
-
 
 
 class _AggField(Field[T], frozen=True, eq=False):
@@ -275,96 +176,29 @@ class _AggField(Field[T], frozen=True, eq=False):
     def of(python_type: type[_U], pika_term: pypika.terms.Term) -> "_AggField[_U]":
         return _AggField("", python_type, FieldDef(), cast(pypika.Field, pika_term))
 
-    def to_column(self, params: list[Any], dialect: Any) -> Any:
-        return self.pika_field
-
     def aliased(self, alias: str) -> Field[T]:
         return _AggField.of(self.python_type, self.pika_field.as_(alias))
 
-    def over(self, *partition_by: "Field[Any]") -> "WindowSpec":
-        fn_name = getattr(self.pika_field, "name", "").upper()
-        analytic_cls = _ANALYTIC_FN_MAP.get(fn_name, pypika.analytics.RowNumber)
-        args = getattr(self.pika_field, "args", [])
-        analytic_fn = analytic_cls(*args)
-        return WindowSpec(analytic_fn, partition_by, ())
+
+class _PgBuilder(pypika.queries.QueryBuilder):
+    """pypika's builder, with PostgreSQL's ``DISTINCT ON (…)`` and ``FOR UPDATE SKIP LOCKED``."""
+
+    _distinct_on: list[Any] = []
+    _lock: str = ""
+
+    def _distinct_sql(self, **kwargs: Any) -> str:
+        if self._distinct_on:
+            return "DISTINCT ON (" + ",".join(t.get_sql(**kwargs) for t in self._distinct_on) + ") "
+        return super()._distinct_sql(**kwargs)
+
+    def _for_update_sql(self, **kwargs: Any) -> str:
+        return " " + self._lock if self._lock else ""
 
 
-class _CoalesceField(Field[T], frozen=True, eq=False):
-    """COALESCE(col, default) — default is bound as a parameter at build time."""
-
-    _source: Any = None        # a Field[T]; see note on _ArithField._left
-    _default: Any = None
-    _alias: str | None = None
-
-    @staticmethod
-    def of(source: Field[_U], default: Any, alias: str | None = None) -> "_CoalesceField[_U]":
-        return _CoalesceField(
-            source.column_name, source.python_type, source.field_def,
-            source.pika_field, source, default, alias,
-        )
-
-    def aliased(self, alias: str) -> Field[T]:
-        source: Field[T] = self._source
-        return _CoalesceField.of(source, self._default, alias)
-
-    def to_column(self, params: list[Any], dialect: Any) -> Any:
-        source: Field[Any] = self._source
-        params.append(self._default)
-        default_term = pypika.terms.Parameter(dialect.placeholder(len(params)))
-        term = pypika.functions.Coalesce(source.pika_field, default_term)
-        if self._alias:
-            return term.as_(self._alias)
-        return term
-
-
-_ANALYTIC_FN_MAP: dict[str, type] = {
-    "AVG":   pypika.analytics.Avg,
-    "SUM":   pypika.analytics.Sum,
-    "MIN":   pypika.analytics.Min,
-    "MAX":   pypika.analytics.Max,
-    "COUNT": pypika.analytics.Count,
-}
-
-
-class _SortedField(Field[T], frozen=True, eq=False):
-    """A Field annotated with a sort direction; produced by Field.desc() / Field.asc()."""
-
-    descending: bool = False
-
-    @staticmethod
-    def of(source: "Field[_U]", descending: bool) -> "_SortedField[_U]":
-        return _SortedField(
-            source.column_name, source.python_type, source.field_def,
-            source.pika_field, descending,
-        )
-
-
-class WindowSpec:
-    """Intermediate produced by Field.over(); chain .order_by() then finalize with .aliased()."""
-
-    def __init__(
-        self,
-        analytic_fn: Any,
-        partition: "tuple[Field[Any], ...]",
-        orderings: "tuple[Field[Any], ...]",
-    ) -> None:
-        self._analytic_fn = analytic_fn
-        self._partition = partition
-        self._orderings = orderings
-
-    def order_by(self, *fields: "Field[Any]") -> "WindowSpec":
-        return WindowSpec(self._analytic_fn, self._partition, self._orderings + fields)
-
-    def aliased(self, alias: str) -> "Field[Any]":
-        pika_partitions = [f.pika_field for f in self._partition]
-        term = self._analytic_fn.over(*pika_partitions)
-        for f in self._orderings:
-            if isinstance(f, _SortedField):
-                order = pypika.enums.Order.desc if f.descending else pypika.enums.Order.asc
-                term = term.orderby(f.pika_field, order=order)
-            else:
-                term = term.orderby(f.pika_field)
-        return _AggField.of(type(None), term.as_(alias))
+class _PgQuery(pypika.Query):
+    @classmethod
+    def _builder(cls, **kwargs: Any) -> pypika.queries.QueryBuilder:
+        return _PgBuilder(**kwargs)
 
 
 class _RawTerm(pypika.terms.Term):
@@ -397,6 +231,19 @@ def excluded(proxy: "Field[T]") -> "Field[T]":
         proxy.column_name, proxy.python_type, proxy.field_def,
         cast(pypika.Field, _ExcludedTerm(proxy.column_name)),
     )
+
+
+class _WasInserted(Expr[bool], frozen=True, eq=False):
+    """``xmax = 0``: a row an upsert inserted, not one it updated."""
+
+    table: Any  # pypika.Table
+
+    @property
+    def python_type(self) -> Any:
+        return bool
+
+    def to_term(self, params: list[Any], dialect: Any) -> Any:
+        return NamespacedField("xmax", table=self.table) == 0
 
 
 Column = Field  # alias
@@ -586,7 +433,7 @@ def _validate_view_columns(cls: type, query: Any) -> None:
                 f"View {cls.__name__!r}: column {body[0]!r} is not present in the query"
             )
         qcol = query_cols[idx]
-        qname = getattr(qcol.pika_field, "alias", None) or qcol.column_name
+        qname = qcol.output_name
         qtype = qcol.python_type
         if body[0] != qname:
             raise TypeError(
@@ -600,7 +447,7 @@ def _validate_view_columns(cls: type, query: Any) -> None:
             )
     if len(body_fields) != len(query_cols):
         extra = query_cols[len(body_fields)]
-        ename = getattr(extra.pika_field, "alias", None) or extra.column_name
+        ename = extra.output_name
         raise TypeError(
             f"View {cls.__name__!r}: query column {ename!r} is not declared on the View body"
         )
@@ -615,10 +462,12 @@ class Entity(metaclass=D2Meta):
     # Query state defaults — inherited by all subclasses and overridden per-clone
     __columns__: ClassVar[tuple[Field[Any], ...]] = ()
     __filters__: ClassVar[tuple[Filter, ...]] = ()
-    __orderings__: ClassVar[tuple[tuple[Field[Any], bool], ...]] = ()
+    __orderings__: ClassVar[tuple[Sorted, ...]] = ()
     __row_limit__: ClassVar[int | None] = None
     __row_offset__: ClassVar[int | None] = None
     __is_distinct__: ClassVar[bool] = False
+    __distinct_on__: ClassVar[tuple[Expr[Any], ...]] = ()
+    __lock__: ClassVar[str] = ""
     __joins__: ClassVar[tuple[JoinClause, ...]] = ()
     __group_bys__: ClassVar[tuple[Field[Any], ...]] = ()
     __havings__: ClassVar[tuple[AnyFilter, ...]] = ()
@@ -703,14 +552,16 @@ class Query(msgspec.Struct, frozen=True):
     """
 
     entity: Any
-    columns: tuple[Field[Any], ...] = ()
+    columns: tuple[Expr[Any], ...] = ()
     filters: tuple[AnyFilter, ...] = ()
-    orderings: tuple[tuple[Field[Any], bool], ...] = ()
+    orderings: tuple[Sorted, ...] = ()
     row_limit: int | None = None
     row_offset: int | None = None
     is_distinct: bool = False
+    distinct_exprs: tuple[Expr[Any], ...] = ()
+    lock: str = ""  # "", "FOR UPDATE" or "FOR UPDATE SKIP LOCKED"
     joins: tuple[JoinClause, ...] = ()
-    group_bys: tuple[Field[Any], ...] = ()
+    group_bys: tuple[Expr[Any], ...] = ()
     havings: tuple[AnyFilter, ...] = ()
     alias: str | None = None
     inner: Any = None
@@ -729,15 +580,15 @@ class Query(msgspec.Struct, frozen=True):
         return cast(pypika.Table, self.entity.__table__)
 
     @property
-    def __fields__(self) -> tuple[Field[Any], ...]:
+    def __fields__(self) -> tuple[Any, ...]:
         # A set operation reports the columns of its left arm: that is what
         # `aliased()` remaps when a union is given a name.
         if self.union_left is not None:
             return self.union_left.__columns__ or self.union_left.__fields__
-        return self.columns or cast(tuple[Field[Any], ...], self.entity.__fields__)
+        return self.columns or cast(tuple[Any, ...], self.entity.__fields__)
 
     @property
-    def __columns__(self) -> tuple[Field[Any], ...]:
+    def __columns__(self) -> tuple[Expr[Any], ...]:
         return self.columns
 
     @property
@@ -777,7 +628,7 @@ class Query(msgspec.Struct, frozen=True):
         return self.filters
 
     @property
-    def __orderings__(self) -> tuple[tuple[Field[Any], bool], ...]:
+    def __orderings__(self) -> tuple[Sorted, ...]:
         return self.orderings
 
     @property
@@ -785,7 +636,7 @@ class Query(msgspec.Struct, frozen=True):
         return self.joins
 
     @property
-    def __group_bys__(self) -> tuple[Field[Any], ...]:
+    def __group_bys__(self) -> tuple[Expr[Any], ...]:
         return self.group_bys
 
     @property
@@ -795,6 +646,14 @@ class Query(msgspec.Struct, frozen=True):
     @property
     def __is_distinct__(self) -> bool:
         return self.is_distinct
+
+    @property
+    def __distinct_on__(self) -> tuple[Expr[Any], ...]:
+        return self.distinct_exprs
+
+    @property
+    def __lock__(self) -> str:
+        return self.lock
 
     @property
     def __ctes__(self) -> tuple[Any, ...]:
@@ -810,8 +669,12 @@ class Query(msgspec.Struct, frozen=True):
 
     # -- builder --------------------------------------------------------------
 
-    def select(self, *proxies: Field[Any]) -> "Query":
+    def select(self, *proxies: Expr[Any]) -> "Query":
         return msgspec.structs.replace(self, columns=proxies)
+
+    def count(self) -> "Query":
+        """Count the rows this query would return: ``SELECT COUNT(*)``."""
+        return msgspec.structs.replace(self, columns=(Rows.count(),))
 
     def select_all(self) -> "Query":
         return msgspec.structs.replace(self, columns=self.entity.__fields__)
@@ -819,12 +682,9 @@ class Query(msgspec.Struct, frozen=True):
     def where(self, filter: AnyFilter) -> "Query":
         return msgspec.structs.replace(self, filters=self.filters + (filter,))
 
-    def order_by(self, *fields: Field[Any], desc: bool = False) -> "Query":
-        orderings: list[tuple[Field[Any], bool]] = []
-        for f in fields:
-            is_desc = f.descending if isinstance(f, _SortedField) else desc
-            orderings.append((f, is_desc))
-        return msgspec.structs.replace(self, orderings=self.orderings + tuple(orderings))
+    def order_by(self, *fields: Expr[Any] | Sorted, desc: bool = False) -> "Query":
+        orderings = tuple(f if isinstance(f, Sorted) else Sorted(f, desc) for f in fields)
+        return msgspec.structs.replace(self, orderings=self.orderings + orderings)
 
     def limit(self, n: int) -> "Query":
         return msgspec.structs.replace(self, row_limit=n)
@@ -835,23 +695,33 @@ class Query(msgspec.Struct, frozen=True):
     def distinct(self) -> "Query":
         return msgspec.structs.replace(self, is_distinct=True)
 
-    def _join(self, other: Any, on: AnyFilter | None, kind: str) -> "Query":
+    def distinct_on(self, *exprs: Expr[Any]) -> "Query":
+        """``SELECT DISTINCT ON (…)``: the first row of each group, by this query's ORDER BY."""
+        return msgspec.structs.replace(self, distinct_exprs=self.distinct_exprs + exprs)
+
+    def for_update(self, *, skip_locked: bool = False) -> "Query":
+        """Lock the rows read: ``FOR UPDATE``, or ``FOR UPDATE SKIP LOCKED`` to pass over locked ones."""
+        return msgspec.structs.replace(self, lock="FOR UPDATE SKIP LOCKED" if skip_locked else "FOR UPDATE")
+
+    def _join(self, other: Any, on: AnyFilter | None, kind: str, lateral: bool) -> "Query":
+        if on is None and kind != "cross" and not lateral:
+            raise TypeError(f"a {kind} join needs `on=`; only a lateral join may leave it out (ON TRUE)")
         table = other if getattr(other, "__inner__", None) is not None else other.__table__
-        return msgspec.structs.replace(self, joins=self.joins + (JoinClause(table, on, kind),))
+        return msgspec.structs.replace(self, joins=self.joins + (JoinClause(table, on, kind, lateral),))
 
-    def join(self, other: Any, *, on: AnyFilter) -> "Query":
-        return self._join(other, on, "inner")
+    def join(self, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> "Query":
+        return self._join(other, on, "inner", lateral)
 
-    def left_join(self, other: Any, *, on: AnyFilter) -> "Query":
-        return self._join(other, on, "left")
+    def left_join(self, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> "Query":
+        return self._join(other, on, "left", lateral)
 
-    def right_join(self, other: Any, *, on: AnyFilter) -> "Query":
-        return self._join(other, on, "right")
+    def right_join(self, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> "Query":
+        return self._join(other, on, "right", lateral)
 
-    def cross_join(self, other: Any) -> "Query":
-        return self._join(other, None, "cross")
+    def cross_join(self, other: Any, *, lateral: bool = False) -> "Query":
+        return self._join(other, None, "cross", lateral)
 
-    def group_by(self, *proxies: Field[Any]) -> "Query":
+    def group_by(self, *proxies: Expr[Any]) -> "Query":
         return msgspec.structs.replace(self, group_bys=self.group_bys + proxies)
 
     def having(self, criterion: AnyFilter) -> "Query":
@@ -863,10 +733,23 @@ class Query(msgspec.Struct, frozen=True):
     def json(self, *, raw: bool = False) -> "Query":
         return msgspec.structs.replace(self, as_json=JsonMode.RAW if raw else JsonMode.DECODED)
 
-    def as_scalar(self) -> Any:
+    def as_scalar(self) -> "ScalarSubquery":
+        """This query as a value: its one column of its one row."""
         from .query import ScalarSubquery
 
         return ScalarSubquery(inner=self)
+
+    def as_array(self) -> "Expr[list[Any]]":
+        """This query's one column as an array: ``ARRAY(subquery)``."""
+        from .query import ArraySubquery
+
+        return ArraySubquery(inner=self)
+
+    def exists(self) -> "Exists":
+        """Whether this query returns any row: ``EXISTS (subquery)``."""
+        from .query import Exists
+
+        return Exists(inner=self)
 
     def _set_op(self, other: Any, op: str) -> "Query":
         # Everything else resets: the operands carry their own state, and what
@@ -891,31 +774,12 @@ class Query(msgspec.Struct, frozen=True):
         type. Naming a query happens once per query, so the class construction
         this costs is not on the builder's hot path.
         """
-        alias_table = pypika.Table(alias)
-        ns: dict[str, Any] = {"__table__": alias_table, "__fields__": ()}
-        for key in _QUERY_STATE_KEYS:
-            ns[key] = _DEFAULTS[key]
-        ns["__alias__"] = alias
-        ns["__inner__"] = self
-
-        source_cols = self.__fields__
-        new_fields: list[Field[Any]] = []
-        for col in source_cols:
-            col_alias = getattr(col.pika_field, "alias", None)
-            name: str = col_alias or col.column_name
-            if not name:
-                continue
-            pika = NamespacedField(name, table=alias_table)
-            proxy = Field(name, col.python_type, col.field_def, pika)
-            ns[name] = proxy
-            new_fields.append(proxy)
-        ns["__fields__"] = tuple(new_fields)
-        return cast(type[Any], D2Meta(self.entity.__name__, (self.entity,), ns))
+        return relation(self.entity, alias, self, self.__fields__)
 
     # -- rendering ------------------------------------------------------------
 
     def as_pypika(self, params: list[Any], dialect: Dialect, cte_names: frozenset[str] = frozenset()) -> Any:
-        pika_cols = [col.to_column(params, dialect) for col in self.columns]
+        pika_cols: list[Any] = []
         for child in self.prefetches:
             alias: str = child.__alias__
             inner: Any = child.__inner__
@@ -926,20 +790,38 @@ class Query(msgspec.Struct, frozen=True):
             else:
                 prefetch_sql = f"(SELECT COALESCE(json_agg(t),'[]'::json) FROM ({inner_sql}) t) AS \"{alias}\""
             pika_cols.append(_RawTerm(prefetch_sql))
-        q = pypika.Query.from_(self.entity.__table__).select(*pika_cols)
+        from .expr import SetFunction, SqlItem, sort_term
+
+        distinct_on = [e.to_term(params, dialect) for e in self.distinct_exprs]
+        pika_cols = [col.to_term(params, dialect) for col in self.columns] + pika_cols
+        source: Any = self.entity.__table__
+        if isinstance(self.inner, SetFunction) and self.alias is not None:
+            source = SqlItem(self.inner.from_sql(self.alias, params, dialect))
+        elif isinstance(self.inner, Query) and self.alias is not None and self.alias not in cte_names:
+            body = (
+                self.inner._build_set_op(params, dialect)
+                if self.inner.union_left is not None
+                else self.inner.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
+            )
+            source = SqlItem(f'({body}) "{self.alias}"')
+        q = _PgQuery.from_(source).select(*pika_cols)
+        q._distinct_on = distinct_on  # pyright: ignore[reportAttributeAccessIssue]
+        q._lock = self.lock  # pyright: ignore[reportAttributeAccessIssue]
         if self.is_distinct:
             q = q.distinct()
+        if self.lock:
+            q = q.for_update()
         for jc in self.joins:
             q = jc.apply_to(q, params, dialect, cte_names)
+        # Parameters are numbered as they are rendered, so render in the order SQL reads.
         for f in self.filters:
-            q = q.where(f.to_pypika(params, dialect))
-        for field, is_desc in self.orderings:
-            order = pypika.enums.Order.desc if is_desc else pypika.enums.Order.asc
-            q = q.orderby(field.pika_field, order=order)
+            q = q.where(f.to_term(params, dialect))
         for gb in self.group_bys:
-            q = q.groupby(gb.pika_field)
+            q = q.groupby(gb.to_term(params, dialect))
         for h in self.havings:
-            q = q.having(h.to_pypika(params, dialect))
+            q = q.having(h.to_term(params, dialect))
+        for o in self.orderings:
+            q = q.orderby(sort_term(o, params, dialect, explicit_asc=True))
         if self.row_limit is not None:
             q = q.limit(self.row_limit)
         if self.row_offset is not None:
@@ -952,9 +834,9 @@ class Query(msgspec.Struct, frozen=True):
         sql = f"({left_sql}) {self.set_op} ({right_sql})"
         if self.orderings:
             parts: list[str] = []
-            for f, is_desc in self.orderings:
-                direction = "DESC" if is_desc else "ASC"
-                parts.append(f'"{f.column_name}" {direction}')
+            for o in self.orderings:
+                direction = "DESC" if o.descending else "ASC"
+                parts.append(f'"{o.expr.output_name}" {direction}' + (f" NULLS {o.nulls}" if o.nulls else ""))
             sql += " ORDER BY " + ", ".join(parts)
         if self.row_limit is not None:
             sql += f" LIMIT {self.row_limit}"
@@ -990,22 +872,56 @@ class Query(msgspec.Struct, frozen=True):
 
     def _build_with(self, dialect: Dialect = PostgresDialect()) -> tuple[str, tuple[Any, ...]]:
         params: list[Any] = []
-        cte_names = frozenset(v.__alias__ for v in self.ctes)
-        cte_parts: list[str] = []
-        for view in self.ctes:
-            inner = view.__inner__
-            union_left = getattr(inner, "__union_left__", None)
-            if union_left is not None:
-                left_sql = union_left.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
-                right_sql = inner.__union_right__.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
-                union_kw = inner.__set_op__ or "UNION"
-                body_sql = f"{left_sql} {union_kw} {right_sql}"
-            else:
-                body_sql = inner.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
-            cte_parts.append(f'"{view.__alias__}" AS ({body_sql})')
+        prefix, cte_names = render_ctes(self.ctes, self.recursive, params, dialect)
         main_sql = self.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
-        prefix = "WITH RECURSIVE " if self.recursive else "WITH "
-        return prefix + ", ".join(cte_parts) + " " + main_sql, tuple(params)
+        return prefix + main_sql, tuple(params)
+
+
+def relation(entity: Any, alias: str, inner: Any, columns: tuple[Any, ...]) -> type[Any]:
+    """A named relation over ``inner`` -- a query, or a write's RETURNING -- whose columns are ``columns``."""
+    alias_table = pypika.Table(alias)
+    ns: dict[str, Any] = {"__table__": alias_table, "__fields__": ()}
+    for key in _QUERY_STATE_KEYS:
+        ns[key] = _DEFAULTS[key]
+    ns["__alias__"] = alias
+    ns["__inner__"] = inner
+
+    new_fields: list[Field[Any]] = []
+    for col in columns:
+        name: str = col.output_name
+        if not name:
+            continue
+        pika = NamespacedField(name, table=alias_table)
+        proxy = Field(name, col.python_type, getattr(col, "field_def", None) or FieldDef(), pika)
+        ns[name] = proxy
+        new_fields.append(proxy)
+    ns["__fields__"] = tuple(new_fields)
+    return cast(type[Any], D2Meta(entity.__name__, (entity,), ns))
+
+
+def render_ctes(ctes: tuple[Any, ...], recursive: bool, params: list[Any], dialect: Dialect) -> tuple[str, frozenset[str]]:
+    """``WITH "a" AS (...), ...`` and the CTE names it binds; ``""`` when there are none."""
+    from .query import WriteQuery
+
+    cte_names = frozenset(v.__alias__ for v in ctes)
+    if not ctes:
+        return "", cte_names
+    cte_parts: list[str] = []
+    for view in ctes:
+        inner = view.__inner__
+        union_left = getattr(inner, "__union_left__", None)
+        if isinstance(inner, WriteQuery):
+            body_sql = inner.render(params, dialect, cte_names)
+        elif union_left is not None:
+            left_sql = union_left.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
+            right_sql = inner.__union_right__.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
+            union_kw = inner.__set_op__ or "UNION"
+            body_sql = f"{left_sql} {union_kw} {right_sql}"
+        else:
+            body_sql = inner.as_pypika(params, dialect, cte_names).get_sql(quote_char='"')
+        cte_parts.append(f'"{view.__alias__}" AS ({body_sql})')
+    prefix = "WITH RECURSIVE " if recursive else "WITH "
+    return prefix + ", ".join(cte_parts) + " ", cte_names
 
 
 class Selectable(Entity):
@@ -1023,7 +939,7 @@ class Selectable(Entity):
         return Query(entity=cls, alias=cls.__alias__, inner=cls.__inner__)
 
     @classmethod
-    def select(cls, *proxies: Field[Any]) -> Query:
+    def select(cls, *proxies: Expr[Any]) -> Query:
         return cls._query().select(*proxies)
 
     @classmethod
@@ -1035,7 +951,7 @@ class Selectable(Entity):
         return cls._query().where(filter)
 
     @classmethod
-    def order_by(cls, *fields: Field[Any], desc: bool = False) -> Query:
+    def order_by(cls, *fields: Expr[Any] | Sorted, desc: bool = False) -> Query:
         return cls._query().order_by(*fields, desc=desc)
 
     @classmethod
@@ -1051,23 +967,31 @@ class Selectable(Entity):
         return cls._query().distinct()
 
     @classmethod
-    def join(cls, other: Any, *, on: AnyFilter) -> Query:
-        return cls._query().join(other, on=on)
+    def distinct_on(cls, *exprs: Expr[Any]) -> Query:
+        return cls._query().distinct_on(*exprs)
 
     @classmethod
-    def left_join(cls, other: Any, *, on: AnyFilter) -> Query:
-        return cls._query().left_join(other, on=on)
+    def for_update(cls, *, skip_locked: bool = False) -> Query:
+        return cls._query().for_update(skip_locked=skip_locked)
 
     @classmethod
-    def right_join(cls, other: Any, *, on: AnyFilter) -> Query:
-        return cls._query().right_join(other, on=on)
+    def join(cls, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> Query:
+        return cls._query().join(other, on=on, lateral=lateral)
 
     @classmethod
-    def cross_join(cls, other: Any) -> Query:
-        return cls._query().cross_join(other)
+    def left_join(cls, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> Query:
+        return cls._query().left_join(other, on=on, lateral=lateral)
 
     @classmethod
-    def group_by(cls, *proxies: Field[Any]) -> Query:
+    def right_join(cls, other: Any, *, on: AnyFilter | None = None, lateral: bool = False) -> Query:
+        return cls._query().right_join(other, on=on, lateral=lateral)
+
+    @classmethod
+    def cross_join(cls, other: Any, *, lateral: bool = False) -> Query:
+        return cls._query().cross_join(other, lateral=lateral)
+
+    @classmethod
+    def group_by(cls, *proxies: Expr[Any]) -> Query:
         return cls._query().group_by(*proxies)
 
     @classmethod
@@ -1095,7 +1019,15 @@ class Selectable(Entity):
         return cls._query().json(raw=raw)
 
     @classmethod
-    def as_scalar(cls) -> Any:
+    def to_json(cls, *, binary: bool = False) -> Expr[Self]:
+        """This relation's whole row as one JSON object: ``to_json("alias")``."""
+        tbl = cls.__table__
+        name = getattr(tbl, "alias", None) or tbl.get_table_name()
+        entity = next((c for c in cls.__mro__ if "__alias__" not in vars(c)), cls)
+        return RowJson(name, binary, entity)
+
+    @classmethod
+    def as_scalar(cls) -> "ScalarSubquery":
         return cls._query().as_scalar()
 
     @classmethod
@@ -1112,6 +1044,7 @@ class Writable(Entity):
 
     @classmethod
     def insert(cls, rows: "list[dict[str, Any]] | None" = None, **kwargs: Any) -> InsertQuery:
+        from .migrations.snapshot import sql_type_for
         from .query import InsertQuery
         # Removed keyword args fall into **kwargs and would become bogus columns;
         # reject the old parameter explicitly so stale callers fail loudly.
@@ -1125,8 +1058,19 @@ class Writable(Entity):
             first_cols = set(rows[0].keys())
             if any(set(r.keys()) != first_cols for r in rows[1:]):
                 raise ValueError("all rows must have a consistent set of columns")
-            return InsertQuery(source=cls.__table__, rows=tuple(dict(r) for r in rows), is_many=True)
-        return InsertQuery(source=cls.__table__, rows=(kwargs,), is_many=False)
+            types = tuple(sql_type_for(getattr(cls, col).python_type) for col in rows[0])
+            return InsertQuery(source=cls.__table__, rows=tuple(dict(r) for r in rows), column_types=types, is_many=True, entity=cls)
+        return InsertQuery(source=cls.__table__, rows=(kwargs,), is_many=False, entity=cls)
+
+    @classmethod
+    def insert_from(cls, query: Any, columns: "list[Field[Any]] | None" = None) -> InsertQuery:
+        """``INSERT INTO this (columns) SELECT ...``; the columns default to the query's output names."""
+        from .query import InsertQuery
+
+        names = tuple(c.column_name for c in columns) if columns is not None else tuple(
+            c.output_name for c in query.__columns__
+        )
+        return InsertQuery(source=cls.__table__, select=query, columns=names, entity=cls)
 
     @classmethod
     def update(cls, **assignments: Any) -> UpdateQuery:
@@ -1135,12 +1079,17 @@ class Writable(Entity):
             (getattr(cls, attr).column_name, value)
             for attr, value in assignments.items()
         )
-        return UpdateQuery(source=cls.__table__, assignments=col_assignments)
+        return UpdateQuery(source=cls.__table__, assignments=col_assignments, entity=cls)
 
     @classmethod
     def delete(cls) -> DeleteQuery:
         from .query import DeleteQuery
-        return DeleteQuery(source=cls.__table__)
+        return DeleteQuery(source=cls.__table__, entity=cls)
+
+    @classmethod
+    def was_inserted(cls) -> Expr[bool]:
+        """In an upsert's RETURNING: true for a row the insert made, false for one the conflict updated."""
+        return _WasInserted(table=cls.__table__)
 
 
 class Table(Selectable, Writable):

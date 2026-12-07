@@ -127,3 +127,20 @@ class TestAsScalar:
             ' AND "users"."name"=$2'
         )
         assert params == (0, "alice")
+
+
+class TestMembershipOverSetOp:
+    def test_isin_union_renders_the_set_operation(self):
+        ids = Orders.select(Orders.user_id).where(Orders.amount > 5).union(Users.select(Users.id))
+        sql, params = Users.select(Users.name).where(Users.id.isin(ids)).build()
+        assert sql == (
+            'SELECT "users"."name" FROM "public"."users" WHERE "users"."id" IN'
+            ' ((SELECT "orders"."user_id" FROM "public"."orders" WHERE "orders"."amount">$1)'
+            ' UNION (SELECT "users"."id" FROM "public"."users"))'
+        )
+        assert params == (5,)
+
+    def test_notin_union_renders_the_set_operation(self):
+        ids = Orders.select(Orders.user_id).union(Users.select(Users.id))
+        sql, _ = Users.select(Users.name).where(Users.id.notin(ids)).build()
+        assert 'NOT IN ((SELECT "orders"."user_id"' in sql

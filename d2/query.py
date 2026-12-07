@@ -100,7 +100,20 @@ class ScalarSubquery(Expr[Any], frozen=True, eq=False):
         return columns[0].python_type if columns else type(None)
 
     def to_term(self, params: list[Any], dialect: Any) -> Any:
-        return self.inner.as_pypika(params, dialect)
+        return _ScalarTerm(self.inner.as_pypika(params, dialect))
+
+
+class _ScalarTerm(pypika.terms.Term):
+    """A query as a value: always in parentheses, which pypika leaves out in a write's WHERE."""
+
+    def __init__(self, query: Any) -> None:
+        super().__init__(alias=None)
+        self.query = query
+
+    def get_sql(self, **kwargs: Any) -> str:
+        with_alias = kwargs.pop("with_alias", False)
+        sql = self.query.get_sql(**{**kwargs, "subquery": True})
+        return format_alias_sql(sql, self.alias, quote_char=kwargs.get("quote_char")) if with_alias else sql
 
 
 class _ArrayTerm(pypika.terms.Term):
@@ -130,7 +143,9 @@ class ArraySubquery(Expr[Any], frozen=True, eq=False):
 
 class _ExistsTerm(pypika.terms.ExistsCriterion):
     def get_sql(self, **kwargs: Any) -> str:
-        sql: str = cast(Any, super()).get_sql(**{k: v for k, v in kwargs.items() if k != "with_alias"})
+        # Always parenthesized: a DELETE or UPDATE renders its WHERE without asking for subqueries.
+        inner = {k: v for k, v in kwargs.items() if k != "with_alias"} | {"subquery": True}
+        sql: str = cast(Any, super()).get_sql(**inner)
         return format_alias_sql(sql, self.alias, **kwargs) if kwargs.get("with_alias") else sql
 
 
@@ -188,12 +203,17 @@ class JoinClause(msgspec.Struct, frozen=True):
         if self.kind == "cross":
             return q.join(pika_table, pypika.enums.JoinType.cross).cross()
         assert self.criterion is not None
-        if self.kind == "inner":
-            return q.join(pika_table).on(self.criterion.to_term(params, dialect))
-        elif self.kind == "left":
-            return q.left_join(pika_table).on(self.criterion.to_term(params, dialect))
-        elif self.kind == "right":
-            return q.right_join(pika_table).on(self.criterion.to_term(params, dialect))
+        # Appended as-is rather than through pypika's ``on``: its check knows only the tables it was handed, so it
+        # refuses a criterion naming a subquery joined earlier, or the outer row of a correlated subquery.
+        from pypika.queries import JoinOn
+
+        how = {
+            "inner": pypika.enums.JoinType.inner,
+            "left": pypika.enums.JoinType.left,
+            "right": pypika.enums.JoinType.right,
+        }
+        on = self.criterion.to_term(params, dialect)
+        getattr(q, "_joins").append(JoinOn(cast(Any, pika_table), how[self.kind], on, None))
         return q
 
 

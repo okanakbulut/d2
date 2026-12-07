@@ -201,6 +201,11 @@ class TestArithmeticExpressions:
         assert sql == 'SELECT "users"."age"/$1 FROM "public"."users"'
         assert params == (10,)
 
+    def test_mod_literal(self):
+        sql, params = Users.select(Users.age % 7).build()
+        assert sql == 'SELECT MOD("users"."age",$1) FROM "public"."users"'
+        assert params == (7,)
+
     def test_add_field_no_params(self):
         sql, params = Users.select(Users.age + Users.id).build()
         assert sql == 'SELECT "users"."age"+"users"."id" FROM "public"."users"'

@@ -84,3 +84,24 @@ class TestExclude:
         q2 = Users.select_all().where(Users.age < 18)
         _, params = q1.exclude(q2).build()
         assert params == (0, 18)
+
+
+class TestChainedSetOperations:
+    def test_a_union_of_a_union_keeps_every_branch(self):
+        a = Users.select(Users.id).where(Users.age == 1)
+        b = Users.select(Users.id).where(Users.age == 2)
+        c = Users.select(Users.id).where(Users.age == 3)
+        sql, params = a.union(b, all=True).union(c, all=True).build()
+        assert sql.count(" UNION ALL ") == 2
+        assert "()" not in sql
+        assert params == (1, 2, 3)
+
+    def test_a_chained_union_selected_from_keeps_every_branch(self):
+        a = Users.select(Users.id).where(Users.age == 1)
+        b = Users.select(Users.id).where(Users.age == 2)
+        c = Users.select(Users.id).where(Users.age == 3)
+        u = a.union(b, all=True).union(c, all=True).aliased("u")
+        sql, params = u.select(u.id).build()
+        assert sql.count(" UNION ALL ") == 2
+        assert "()" not in sql
+        assert params == (1, 2, 3)

@@ -200,3 +200,18 @@ class TestWasInserted:
         sql, _ = q.build()
         assert sql.endswith('RETURNING "users"."id","users"."xmax"=0 "created"')
         assert Users.was_inserted().python_type is bool
+
+
+class TestScalarSubqueryInWrites:
+    def test_an_update_compares_with_a_scalar_subquery_in_parentheses(self):
+        p = Posts.aliased("p")
+        newest = p.select(p.user_id).order_by(p.id.desc()).limit(1)
+        sql, _ = Users.update(age=1).where(Users.id == newest.as_scalar()).build()
+        assert sql.endswith(
+            'WHERE "users"."id"=(SELECT "p"."user_id" FROM "public"."posts" "p" ORDER BY "p"."id" DESC LIMIT 1)'
+        )
+
+    def test_a_delete_compares_with_a_scalar_subquery_in_parentheses(self):
+        newest = Posts.select(Posts.user_id).order_by(Posts.id.desc()).limit(1)
+        sql, _ = Users.delete().where(Users.id == newest.as_scalar()).build()
+        assert '"id"=(SELECT ' in sql

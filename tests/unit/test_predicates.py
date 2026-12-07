@@ -21,6 +21,13 @@ class TestExists:
             '(SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id")'
         )
 
+    def test_exists_in_a_delete_and_an_update(self):
+        posts = Posts.where(Posts.user_id == Users.id).exists()
+        sub = '(SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id")'
+        assert Users.delete().where(~posts).build()[0] == f'DELETE FROM "public"."users" WHERE NOT EXISTS {sub}'
+        assert Users.update(age=1).where(posts).build()[0] == f'UPDATE "public"."users" SET "age"=$1 WHERE EXISTS {sub}'
+
+
     def test_exists_binds_in_render_order(self):
         sql, params = (
             Users.select(Users.id)

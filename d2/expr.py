@@ -11,6 +11,7 @@ value, and a plain value is bound as a parameter.
 import datetime
 import decimal
 import typing
+import types
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast, overload
 
 import msgspec
@@ -213,6 +214,10 @@ class Expr(msgspec.Struct, Generic[T], frozen=True, eq=False):
     def __truediv__(self, other: Any) -> "Expr[T]":
         return Arith(self, "/", other)
 
+    def __mod__(self, other: Any) -> "Expr[T]":
+        """The remainder: ``MOD(self, other)``."""
+        return Arith(self, "%", other)
+
     # -- scalar functions -----------------------------------------------------
 
     def coalesce(self, *others: Any) -> "Expr[T]":
@@ -382,6 +387,8 @@ class Arith(Expr[T], frozen=True, eq=False):
             return left - right
         if self.op == "*":
             return left * right
+        if self.op == "%":
+            return pypika.terms.Function("MOD", left, right)
         return left / right
 
 
@@ -943,6 +950,14 @@ class TypedArray(Expr[Any], frozen=True, eq=False):
         return pypika.functions.Cast(bind(self.values, params, dialect), f"{self.sql_type}[]")
 
 
+def _non_null(python_type: Any) -> Any:
+    """``T`` of ``T | None``: a null is any column's value, not its type."""
+    if typing.get_origin(python_type) not in (typing.Union, types.UnionType):
+        return python_type
+    members: list[Any] = [m for m in typing.get_args(python_type) if m is not type(None)]
+    return members[0] if len(members) == 1 else cast(Any, typing.Union).__getitem__(tuple(members))
+
+
 def Unnest(row_type: type[Any], rows: "typing.Sequence[Any]") -> SetFunction:
     """``unnest($1::t[], $2::u[], …)``: ``rows`` as a relation, one typed array per field of ``row_type``.
 
@@ -951,5 +966,5 @@ def Unnest(row_type: type[Any], rows: "typing.Sequence[Any]") -> SetFunction:
     from .migrations.snapshot import sql_type_for
 
     fields = msgspec.structs.fields(row_type)
-    args = tuple(TypedArray([getattr(r, f.name) for r in rows], sql_type_for(f.type)) for f in fields)
+    args = tuple(TypedArray([getattr(r, f.name) for r in rows], sql_type_for(_non_null(f.type))) for f in fields)
     return SetFunction("UNNEST", args, tuple((f.name, f.type) for f in fields))

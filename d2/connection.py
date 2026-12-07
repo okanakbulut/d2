@@ -116,6 +116,19 @@ class AsyncConnection:
         )
         return [r["name"] for r in rows]
 
+    async def next_value(self, column: Any) -> int:
+        """Take the next value of the serial ``column``'s sequence."""
+        return await self._conn.fetchval("SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE($1, $2))", *_serial(column))
+
+    async def restart_after_max(self, column: Any) -> None:
+        """Make the serial ``column``'s sequence hand out the value past the highest its table holds next."""
+        table, name = _serial(column)
+        await self._conn.execute(
+            f'SELECT SETVAL(PG_GET_SERIAL_SEQUENCE($1, $2), COALESCE(MAX("{name}"), 0) + 1, FALSE) FROM {table}',
+            table,
+            name,
+        )
+
     async def raw_execute(self, sql: str, *args: Any) -> Any:
         return await self._conn.execute(sql, *args)
 
@@ -125,6 +138,14 @@ class AsyncConnection:
 
     def raw_transaction(self) -> Any:
         return self._conn.transaction()
+
+
+def _serial(column: Any) -> tuple[str, str]:
+    """The quoted table of a column proxy (``"schema"."table"``) and the column's name."""
+    table = column.pika_field.table
+    schema = getattr(table, "_schema", None)
+    quoted = f'"{table._table_name}"'
+    return (f'"{schema._name}".{quoted}' if schema else quoted), column.column_name
 
 
 class AsyncpgDriver:

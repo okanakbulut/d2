@@ -106,3 +106,25 @@ class TestCompoundCriterion:
             ' ON "mgr"."id"="rep"."manager_id" AND "rep"."name"=$1'
         )
         assert params == ("Alice",)
+
+
+class TestJoinOnAnEarlierSource:
+    def test_a_table_joined_on_a_derived_table_joined_before_it(self):
+        latest = Posts.select(Posts.user_id, Posts.title).aliased("latest")
+        sql, params = (
+            Users.select(Users.id, Employees.name)
+            .cross_join(latest)
+            .left_join(Employees, on=Employees.name == latest.title)
+            .build()
+        )
+        assert sql == (
+            'SELECT "users"."id","employees"."name" FROM "public"."users"'
+            ' CROSS JOIN (SELECT "posts"."user_id","posts"."title" FROM "public"."posts") "latest"'
+            ' LEFT JOIN "public"."employees" ON "employees"."name"="latest"."title"'
+        )
+        assert params == ()
+
+    def test_a_correlated_subquery_may_join_on_the_outer_row(self):
+        inner = Posts.select(Posts.id).join(Employees, on=(Employees.id == Posts.user_id) & (Employees.name == Users.name))
+        sql, _ = Users.select(Users.id).where(inner.exists()).build()
+        assert 'JOIN "public"."employees" ON "employees"."id"="posts"."user_id" AND "users"."name"="employees"."name"' in sql

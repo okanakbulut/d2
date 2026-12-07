@@ -70,6 +70,11 @@ class Filter(Expr[bool], frozen=True, eq=False):
 
     def _membership(self, col: Any, params: list[Any], dialect: Any) -> pypika.terms.Criterion:
         value: Any = self.value
+        if getattr(value, "__union_left__", None) is not None:
+            from .expr import SqlItem
+
+            sub: Any = SqlItem(f"({value._build_set_op(params, dialect)})")
+            return _Infix(col, " IN " if self.op == "in" else " NOT IN ", sub)
         if hasattr(value, "as_pypika"):
             sub = value.as_pypika(params, dialect)
             return col.isin(sub) if self.op == "in" else col.notin(sub)

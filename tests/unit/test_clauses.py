@@ -108,6 +108,16 @@ class TestSetReturningSources:
             'WHERE "users"."id"="posts"."user_id") "g") "titles" FROM "public"."users"'
         )
 
+    def test_unnest_types_an_optional_field_by_its_value(self):
+        class Maybe(msgspec.Struct):
+            id: int
+            parent_id: int | None
+
+        t = Unnest(Maybe, [Maybe(1, None)]).aliased("t")
+        sql, params = t.select(t.parent_id).build()
+        assert sql == 'SELECT "t"."parent_id" FROM UNNEST(CAST($1 AS BIGINT[]),CAST($2 AS BIGINT[])) "t"("id","parent_id")'
+        assert params == ([1], [None])
+
     def test_unnest_binds_json_as_text(self):
         class Tagged(msgspec.Struct):
             id: int

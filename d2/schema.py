@@ -829,8 +829,14 @@ class Query(msgspec.Struct, frozen=True):
         return q
 
     def _build_set_op(self, params: list[Any], dialect: Dialect) -> str:
-        left_sql = self.union_left.as_pypika(params, dialect).get_sql(quote_char='"')
-        right_sql = self.union_right.as_pypika(params, dialect).get_sql(quote_char='"')
+        def operand(q: Any) -> str:
+            # An operand that is itself a set operation renders as one, not as an empty select.
+            if getattr(q, "__union_left__", None) is not None:
+                return q._build_set_op(params, dialect)
+            return q.as_pypika(params, dialect).get_sql(quote_char='"')
+
+        left_sql = operand(self.union_left)
+        right_sql = operand(self.union_right)
         sql = f"({left_sql}) {self.set_op} ({right_sql})"
         if self.orderings:
             parts: list[str] = []

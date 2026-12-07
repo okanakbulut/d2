@@ -1,95 +1,120 @@
-"""Unit tests for filter predicates: comparison, string, list, null, range, cross-column."""
+"""Predicates: any boolean expression filters -- EXISTS, NOT, = ANY, IN (subquery), IS DISTINCT FROM, LIKE ESCAPE."""
 
-from d2.filter import Filter
-from .conftest import Users
-
-
-class TestComparisonPredicates:
-    def test_eq_returns_filter(self):
-        assert isinstance(Users.id == 42, Filter)
-
-    def test_eq_stores_value(self):
-        assert (Users.id == 42).value == 42
-
-    def test_eq_sql(self):
-        sql, params = Users.select(Users.id).where(Users.id == 99).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id"=$1'
-        assert params == (99,)
-
-    def test_ne_returns_filter(self):
-        assert isinstance(Users.id != 5, Filter)
-
-    def test_ne_sql(self):
-        sql, params = Users.select(Users.id).where(Users.id != 5).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id"<>$1'
-        assert params == (5,)
-
-    def test_lt_sql(self):
-        sql, params = Users.select(Users.id).where(Users.age < 30).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."age"<$1'
-        assert params == (30,)
-
-    def test_lte_sql(self):
-        sql, params = Users.select(Users.id).where(Users.age <= 30).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."age"<=$1'
-        assert params == (30,)
-
-    def test_gt_sql(self):
-        sql, params = Users.select(Users.id).where(Users.age > 18).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."age">$1'
-        assert params == (18,)
-
-    def test_gte_sql(self):
-        sql, params = Users.select(Users.id).where(Users.age >= 18).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."age">=$1'
-        assert params == (18,)
+from d2 import Clock
+from .conftest import Posts, Users
 
 
-class TestCrossColumnComparison:
-    def test_field_eq_field_no_params(self):
-        sql, params = Users.select(Users.id).where(Users.id == Users.age).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id"="users"."age"'
+class TestExists:
+    def test_exists(self):
+        posts = Posts.where(Posts.user_id == Users.id).exists()
+        sql, params = Users.select(Users.id).where(posts).build()
+        assert sql == (
+            'SELECT "users"."id" FROM "public"."users" WHERE EXISTS '
+            '(SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id")'
+        )
         assert params == ()
 
+    def test_not_exists(self):
+        sql, _ = Users.select(Users.id).where(~Posts.where(Posts.user_id == Users.id).exists()).build()
+        assert sql == (
+            'SELECT "users"."id" FROM "public"."users" WHERE NOT EXISTS '
+            '(SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id")'
+        )
 
-class TestStringPredicates:
-    def test_like_sql(self):
-        sql, params = Users.select(Users.name).where(Users.name.like("ali%")).build()
-        assert sql == 'SELECT "users"."name" FROM "public"."users" WHERE "users"."name" LIKE $1'
-        assert params == ("ali%",)
+    def test_exists_binds_in_render_order(self):
+        sql, params = (
+            Users.select(Users.id)
+            .where(Users.age > 1)
+            .where(Posts.where(Posts.title == "x").exists())
+            .build()
+        )
+        assert sql.endswith('WHERE "users"."age">$1 AND EXISTS (SELECT 1 FROM "public"."posts" WHERE "posts"."title"=$2)')
+        assert params == (1, "x")
 
-    def test_ilike_sql(self):
-        sql, params = Users.select(Users.name).where(Users.name.ilike("ALI%")).build()
-        assert sql == 'SELECT "users"."name" FROM "public"."users" WHERE "users"."name" ILIKE $1'
-        assert params == ("ALI%",)
+    def test_exists_is_a_selectable_bool(self):
+        flag = Posts.where(Posts.user_id == Users.id).exists()
+        assert flag.python_type is bool
+        sql, _ = Users.select(Users.id, flag.aliased("has_posts")).build()
+        assert sql == (
+            'SELECT "users"."id",EXISTS (SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id") '
+            '"has_posts" FROM "public"."users"'
+        )
+
+    def test_exists_builds_on_its_own(self):
+        sql, params = Users.where(Users.email == "a").exists().build()
+        assert sql == 'SELECT EXISTS (SELECT 1 FROM "public"."users" WHERE "users"."email"=$1)'
+        assert params == ("a",)
 
 
-class TestListPredicates:
-    def test_isin_sql(self):
-        sql, params = Users.select(Users.id).where(Users.id.isin([1, 2, 3])).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" IN ($1,$2,$3)'
-        assert params == (1, 2, 3)
+class TestNot:
+    def test_not_a_filter(self):
+        sql, params = Users.select(Users.id).where(~(Users.age > 3)).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE NOT "users"."age">$1'
+        assert params == (3,)
 
-    def test_notin_sql(self):
-        sql, params = Users.select(Users.id).where(Users.id.notin([4, 5])).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" NOT IN ($1,$2)'
-        assert params == (4, 5)
+    def test_not_a_compound(self):
+        sql, _ = Users.select(Users.id).where(~((Users.age > 3) | (Users.name == "a"))).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE NOT ("users"."age">$1 OR "users"."name"=$2)'
+
+    def test_combining_with_and_or(self):
+        has = Posts.where(Posts.user_id == Users.id).exists()
+        sql, _ = Users.select(Users.id).where((Users.age > 3) & ~has).build()
+        assert sql == (
+            'SELECT "users"."id" FROM "public"."users" WHERE "users"."age">$1 AND NOT EXISTS '
+            '(SELECT 1 FROM "public"."posts" WHERE "users"."id"="posts"."user_id")'
+        )
 
 
-class TestNullPredicates:
-    def test_isnull_sql(self):
-        sql, params = Users.select(Users.id).where(Users.email.isnull()).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."email" IS NULL'
+class TestAnyAndIn:
+    def test_isin_a_subquery(self):
+        authors = Posts.select(Posts.user_id).where(Posts.title == "x")
+        sql, params = Users.select(Users.id).where(Users.id.isin(authors)).build()
+        assert sql == (
+            'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" IN '
+            '(SELECT "posts"."user_id" FROM "public"."posts" WHERE "posts"."title"=$1)'
+        )
+        assert params == ("x",)
+
+    def test_notin_a_subquery(self):
+        sql, _ = Users.select(Users.id).where(Users.id.notin(Posts.select(Posts.user_id))).build()
+        assert sql == (
+            'SELECT "users"."id" FROM "public"."users" WHERE "users"."id" NOT IN '
+            '(SELECT "posts"."user_id" FROM "public"."posts")'
+        )
+
+    def test_isin_an_array_expression(self):
+        sql, params = Users.select(Users.id).where(Users.name.isin(Users.email.lower())).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."name"=ANY(LOWER("users"."email"))'
         assert params == ()
 
-    def test_isnotnull_sql(self):
-        sql, params = Users.select(Users.id).where(Users.email.isnotnull()).build()
-        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."email" IS NOT NULL'
-        assert params == ()
+    def test_isin_takes_any_iterable_as_one_list(self):
+        _, params = Users.select(Users.id).where(Users.id.isin((1, 2))).build()
+        assert params == ([1, 2],)
 
 
-class TestBetweenPredicate:
-    def test_between_sql(self):
-        sql, params = Users.select(Users.age).where(Users.age.between(18, 65)).build()
-        assert sql == 'SELECT "users"."age" FROM "public"."users" WHERE "users"."age" BETWEEN $1 AND $2'
-        assert params == (18, 65)
+class TestDistinctFrom:
+    def test_is_distinct_from(self):
+        sql, params = Users.select(Users.id).where(Users.name.is_distinct_from("a")).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."name" IS DISTINCT FROM $1'
+        assert params == ("a",)
+
+    def test_is_not_distinct_from_another_expression(self):
+        sql, _ = Users.select(Users.id).where(Users.name.is_not_distinct_from(Users.email)).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."name" IS NOT DISTINCT FROM "users"."email"'
+
+
+class TestLike:
+    def test_like_with_escape(self):
+        sql, params = Users.select(Users.id).where(Users.name.like("a\\_%", escape="\\")).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE "users"."name" LIKE $1 ESCAPE \'\\\''
+        assert params == ("a\\_%",)
+
+
+class TestBooleanExpressions:
+    def test_a_boolean_expression_filters(self):
+        sql, _ = Users.select(Users.id).where(Users.created_at.cast(bool)).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE CAST("users"."created_at" AS BOOLEAN)'
+
+    def test_comparison_with_clock(self):
+        sql, _ = Users.select(Users.id).where(~(Users.created_at < Clock.now())).build()
+        assert sql == 'SELECT "users"."id" FROM "public"."users" WHERE NOT "users"."created_at"<NOW()'

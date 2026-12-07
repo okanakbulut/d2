@@ -58,3 +58,9 @@ class EmpSalary(Table):
     depname: Field[str]
     empno:   Field[int]
     salary:  Field[int]
+
+
+class Docs(Table):
+    __meta__ = TableMeta(table="docs", schema="public")
+    id:   PrimaryKey[int] = field(default=db.serial())
+    data: Field[dict[str, object]]

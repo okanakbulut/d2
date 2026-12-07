@@ -1,4 +1,5 @@
 from . import db
+from .admin import Server
 from .connection import AsyncConnection, AsyncpgDriver
 from .driver import Driver
 from .model import FieldDef, JsonStruct, TableMeta, field
@@ -17,8 +18,13 @@ from .schema import (
     excluded,
 )
 from .query import With
+from .expr import Case, Clock, Expr, Json, Rows, Unnest, Value
 from .dialect import Dialect, PostgresDialect
 __all__ = [
+    "Json",
+    "Rows",
+    "Server",
+    "Unnest",
     "db",
     "AsyncConnection",
     "AsyncpgDriver",
@@ -39,6 +45,10 @@ __all__ = [
     "Table",
     "View",
     "With",
+    "Case",
+    "Clock",
+    "Expr",
+    "Value",
     "excluded",
     "Dialect",
     "PostgresDialect",

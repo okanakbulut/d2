@@ -3,8 +3,8 @@ column aliasing, arithmetic expressions, and insert."""
 
 import pytest
 
-from d2 import TableMeta, Table
-from d2.schema import Field, PrimaryKey, Query
+from d2 import Expr, TableMeta, Table
+from d2.schema import PrimaryKey, Query
 from .conftest import Users, UserModelExplicit
 
 
@@ -206,8 +206,8 @@ class TestArithmeticExpressions:
         assert sql == 'SELECT "users"."age"+"users"."id" FROM "public"."users"'
         assert params == ()
 
-    def test_arithmetic_returns_field(self):
-        assert isinstance(Users.age + 1, Field)
+    def test_arithmetic_returns_an_expression(self):
+        assert isinstance(Users.age + 1, Expr)
 
     def test_aliased_on_arithmetic_expression(self):
         # .aliased() on an arithmetic expression must preserve the full expression
@@ -241,16 +241,16 @@ class TestInsert:
             {"name": "Alice", "email": "a@x.com"},
             {"name": "Bob",   "email": "b@x.com"},
         ]).build()
-        assert sql == 'INSERT INTO "public"."users" ("name","email") VALUES ($1,$2)'
-        assert params == [("Alice", "a@x.com"), ("Bob", "b@x.com")]
+        assert sql == 'INSERT INTO "public"."users" ("name","email") SELECT * FROM unnest(CAST($1 AS TEXT[]),CAST($2 AS TEXT[]))'
+        assert params == (["Alice", "Bob"], ["a@x.com", "b@x.com"])
 
     def test_insert_bulk_keeps_explicit_pk_values(self):
         sql, params = Users.insert([
             {"id": 1, "name": "Alice", "email": "a@x.com"},
             {"id": 2, "name": "Bob",   "email": "b@x.com"},
         ]).build()
-        assert sql == 'INSERT INTO "public"."users" ("id","name","email") VALUES ($1,$2,$3)'
-        assert params == [(1, "Alice", "a@x.com"), (2, "Bob", "b@x.com")]
+        assert sql == 'INSERT INTO "public"."users" ("id","name","email") SELECT * FROM unnest(CAST($1 AS BIGINT[]),CAST($2 AS TEXT[]),CAST($3 AS TEXT[]))'
+        assert params == ([1, 2], ["Alice", "Bob"], ["a@x.com", "b@x.com"])
 
     def test_insert_bulk_empty_raises(self):
         with pytest.raises(ValueError, match="at least one row"):

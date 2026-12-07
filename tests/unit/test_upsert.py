@@ -86,10 +86,10 @@ class TestBulkInsertOnConflict:
             .do_update(name=excluded(Users.name))
             .build()
         )
-        assert sql == 'INSERT INTO "public"."users" ("name","email") VALUES ($1,$2) ON CONFLICT ("email") DO UPDATE SET "name"=EXCLUDED."name"'
-        assert params == [("Alice", "a@x.com"), ("Bob", "b@x.com")]
+        assert sql == 'INSERT INTO "public"."users" ("name","email") SELECT * FROM unnest(CAST($1 AS TEXT[]),CAST($2 AS TEXT[])) ON CONFLICT ("email") DO UPDATE SET "name"=EXCLUDED."name"'
+        assert params == (["Alice", "Bob"], ["a@x.com", "b@x.com"])
 
-    def test_bulk_do_update_literal_appended_to_each_row(self):
+    def test_bulk_do_update_literal_is_bound_once(self):
         sql, params = (
             Users.insert([
                 {"name": "Alice", "email": "a@x.com"},
@@ -99,8 +99,8 @@ class TestBulkInsertOnConflict:
             .do_update(name="Replaced")
             .build()
         )
-        assert sql == 'INSERT INTO "public"."users" ("name","email") VALUES ($1,$2) ON CONFLICT ("email") DO UPDATE SET "name"=$3'
-        assert params == [("Alice", "a@x.com", "Replaced"), ("Bob", "b@x.com", "Replaced")]
+        assert sql == 'INSERT INTO "public"."users" ("name","email") SELECT * FROM unnest(CAST($1 AS TEXT[]),CAST($2 AS TEXT[])) ON CONFLICT ("email") DO UPDATE SET "name"=$3'
+        assert params == (["Alice", "Bob"], ["a@x.com", "b@x.com"], "Replaced")
 
     def test_bulk_do_nothing(self):
         sql, params = (
@@ -112,8 +112,8 @@ class TestBulkInsertOnConflict:
             .do_nothing()
             .build()
         )
-        assert sql == 'INSERT INTO "public"."users" ("name","email") VALUES ($1,$2) ON CONFLICT ("email") DO NOTHING'
-        assert params == [("Alice", "a@x.com"), ("Bob", "b@x.com")]
+        assert sql == 'INSERT INTO "public"."users" ("name","email") SELECT * FROM unnest(CAST($1 AS TEXT[]),CAST($2 AS TEXT[])) ON CONFLICT ("email") DO NOTHING'
+        assert params == (["Alice", "Bob"], ["a@x.com", "b@x.com"])
 
 
 class TestReturning:

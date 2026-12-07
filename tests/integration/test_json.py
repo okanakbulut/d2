@@ -1,130 +1,114 @@
-"""Integration tests for .json() query modifier."""
+# pyright: basic
+"""jsonb access, JSON construction and aggregates against a live PostgreSQL: every parameter resolves and decodes."""
 
-import json
+import typing
 from typing import Any
 
+import asyncpg
+import msgspec
 import pytest
 
-from d2 import db
-from d2 import AsyncConnection, Table, PrimaryKey, Unique, Field, TableMeta, field
+from d2 import AsyncConnection, Field, Json, PrimaryKey, Rows, Table, TableMeta
+from tests.integration.conftest import PG_DSN
 
 
-class JUsers(Table):
-    __meta__ = TableMeta(table="j_users", schema="public")
-    id:    PrimaryKey[int] = field(default=db.serial())
-    name:  Field[str]
-    email: Unique[str]
+class JsDocs(Table):
+    __meta__ = TableMeta(table="js_docs", schema="public")
+    id: PrimaryKey[int]
+    kind: Field[str]
+    data: Field[dict[str, Any]]
 
 
-@pytest.fixture(autouse=True)
-async def setup_tables(pg_conn: Any) -> None:
-    await pg_conn.execute("""
-        CREATE TABLE IF NOT EXISTS public.j_users (
-            id    SERIAL PRIMARY KEY,
-            name  TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE
+class Picked(msgspec.Struct):
+    id: int
+    region: str | None
+    first: Any
+    kind: str | None
+
+
+class DocRow(msgspec.Struct):
+    id: int
+    kind: str
+    data: dict[str, Any]
+
+
+class Summary(msgspec.Struct):
+    ids: list[int]
+    by_kind: dict[str, int]
+    rows: list[DocRow]
+    tagged: int
+    any_big: bool
+
+
+@pytest.fixture
+async def conn() -> typing.AsyncGenerator[AsyncConnection, None]:
+    raw = typing.cast(asyncpg.Connection, await asyncpg.connect(PG_DSN))  # type: ignore[reportUnknownMemberType]
+    encode = lambda v: msgspec.json.encode(v).decode()  # noqa: E731
+    await raw.set_type_codec("jsonb", encoder=encode, decoder=msgspec.json.decode, schema="pg_catalog")
+    await raw.execute("DROP TABLE IF EXISTS public.js_docs")
+    await raw.execute("CREATE TABLE public.js_docs (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, data JSONB NOT NULL)")
+    c = AsyncConnection(raw)
+    await c.execute(
+        JsDocs.insert(
+            [
+                {"id": 1, "kind": "a", "data": {"region": "High", "tags": ["x", "y"], "n": 5}},
+                {"id": 2, "kind": "b", "data": {"tags": ["z"], "role": {"id": 7}}},
+            ]
         )
-    """)
-    await pg_conn.execute("DELETE FROM public.j_users")
-    await pg_conn.execute(
-        "INSERT INTO public.j_users (name, email) VALUES ($1, $2)", "Alice", "alice@example.com"
     )
-    await pg_conn.execute(
-        "INSERT INTO public.j_users (name, email) VALUES ($1, $2)", "Bob", "bob@example.com"
-    )
+    yield c
+    await raw.execute("DROP TABLE public.js_docs")
+    await raw.close()
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_json_single_row_returns_str(pg_conn: Any) -> None:
-    """Without alias, .json() wraps in row_to_json — fetchval returns a raw JSON string."""
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetchval(
-        JUsers.select(JUsers.id, JUsers.name, JUsers.email)
-        .where(JUsers.name == "Alice")
-        .json()
-    )
-    assert isinstance(result, str)
-    data = json.loads(result)
-    assert data["name"] == "Alice"
-    assert data["email"] == "alice@example.com"
-    assert isinstance(data["id"], int)
+async def test_access_and_tests(conn: AsyncConnection) -> None:
+    q = JsDocs.select(
+        JsDocs.id,
+        JsDocs.data["region"].text().aliased("region"),
+        JsDocs.data["tags"][0].aliased("first"),
+        JsDocs.data["n"].json_type().aliased("kind"),
+    ).order_by(JsDocs.id)
+    rows = await conn.fetch(q, list[Picked])
+    assert [(r.id, r.region, r.first, r.kind) for r in rows] == [(1, "High", "x", "number"), (2, None, "z", None)]
 
-@pytest.mark.asyncio(loop_scope="session")
-async def test_json_single_row_returns_object(pg_conn: Any) -> None:
-    """Without alias, .json() wraps in row_to_json — fetchval returns a raw JSON string."""
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetch(
-        JUsers.select(JUsers.id, JUsers.name, JUsers.email)
-        .where(JUsers.name == "Alice")
-        .json(),
-        dict[str, Any],
-    )
-    assert isinstance(result, dict)
-    assert result["name"] == "Alice"
-    assert result["email"] == "alice@example.com"
-    assert isinstance(result["id"], int)
+    def ids(where: Any) -> Any:
+        return conn.fetch(JsDocs.select(JsDocs.id).where(where).order_by(JsDocs.id), list[int])
 
-@pytest.mark.asyncio(loop_scope="session")
-async def test_json_aliased_returns_str_with_list(pg_conn: Any) -> None:
-    """.aliased("users").json() wraps in json_build_object — result is a raw JSON string."""
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetchval(
-        JUsers.select(JUsers.name, JUsers.email)
-        .order_by(JUsers.name)
-        .aliased("users")
-        .json()
-    )
-    assert isinstance(result, str)
-    data = json.loads(result)
-    assert "users" in data
-    rows = data["users"]
-    assert len(rows) == 2
-    assert rows[0]["name"] == "Alice"
-    assert rows[1]["name"] == "Bob"
-
+    assert await conn.fetchval(JsDocs.select(JsDocs.id).where(JsDocs.data.has_key("region"))) == 1
+    assert await conn.fetchval(JsDocs.select(JsDocs.id).where(~JsDocs.data.has_key("region"))) == 2
+    assert await conn.fetchval(JsDocs.select(JsDocs.id).where(JsDocs.data.contains({"tags": ["z"]}))) == 2
+    found = JsDocs.data.path_exists("$.** ? (@.id == $r)", vars=Json.object(r=7, binary=True))
+    assert await conn.fetchval(JsDocs.select(JsDocs.id).where(found)) == 2
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_json_aliased_returns_object_with_list(pg_conn: Any) -> None:
-    """.aliased("users").json() wraps in json_build_object — result is a raw JSON string."""
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetch(
-        JUsers.select(JUsers.name, JUsers.email)
-        .order_by(JUsers.name)
-        .aliased("users")
-        .json(),
-        dict[str, Any],
-    )
-    assert isinstance(result, dict)
-    assert "users" in result
-    rows = result["users"]
-    assert len(rows) == 2
-    assert rows[0]["name"] == "Alice"
-    assert rows[1]["name"] == "Bob"
-
-@pytest.mark.asyncio(loop_scope="session")
-async def test_json_aliased_empty_table_returns_empty_list(pg_conn: Any) -> None:
-    """COALESCE ensures an empty result gives [] rather than NULL."""
-    await pg_conn.execute("DELETE FROM public.j_users")
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetchval(
-        JUsers.select(JUsers.name, JUsers.email)
-        .aliased("users")
-        .json()
-    )
-    assert isinstance(result, str)
-    assert json.loads(result) == {"users": []}
+async def test_merge_and_without(conn: AsyncConnection) -> None:
+    await conn.execute(JsDocs.update(data=JsDocs.data.merge(Json.object(n=9, binary=True)).without("tags")).where(JsDocs.id == 1))
+    assert await conn.fetchval(JsDocs.select(JsDocs.data).where(JsDocs.id == 1)) == {"region": "High", "n": 9}
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_json_with_where_filter(pg_conn: Any) -> None:
-    """WHERE clause is applied inside the inner query before JSON wrapping."""
-    conn = AsyncConnection(pg_conn)
-    result = await conn.fetchval(
-        JUsers.select(JUsers.name, JUsers.email)
-        .where(JUsers.name == "Bob")
-        .aliased("users")
-        .json()
+async def test_aggregates_decode_into_a_struct(conn: AsyncConnection) -> None:
+    q = JsDocs.select(
+        JsDocs.select(JsDocs.id).order_by(JsDocs.id.desc()).as_array().aliased("ids"),
+        JsDocs.kind.object_agg(JsDocs.id, binary=True).aliased("by_kind"),
+        JsDocs.to_json().json_agg(order_by=JsDocs.id).coalesce([]).aliased("rows"),
+        Rows.count(filter=JsDocs.data.has_key("tags")).aliased("tagged"),
+        (JsDocs.id > 1).bool_or().aliased("any_big"),
     )
-    assert isinstance(result, str)
-    assert json.loads(result) == {"users": [{"name": "Bob", "email": "bob@example.com"}]}
+    got = await conn.fetch(q, Summary)
+    assert got is not None
+    assert (got.ids, got.by_kind, got.tagged, got.any_big) == ([2, 1], {"a": 1, "b": 2}, 2, True)
+    assert [(r.id, r.kind) for r in got.rows] == [(1, "a"), (2, "b")]
+    assert got.rows[0].data["region"] == "High"
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_built_json(conn: AsyncConnection) -> None:
+    q = JsDocs.select(
+        Json.object({"id": JsDocs.id, JsDocs.kind: "v", "it's": True}).aliased("o"),
+    ).where(JsDocs.id == 1)
+    assert await conn.fetchval(q) == {"id": 1, "a": "v", "it's": True}
+    arr = JsDocs.select(Json.array(JsDocs.id, "x", binary=True).aliased("a")).where(JsDocs.id == 2)
+    assert await conn.fetchval(arr) == [2, "x"]

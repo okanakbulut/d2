@@ -1,5 +1,7 @@
 """Unit tests for window function SQL generation."""
 
+from d2 import Rows
+
 from .conftest import EmpSalary
 
 
@@ -8,7 +10,7 @@ class TestAvgOverPartitionBy:
         avg_by_dept = (
             EmpSalary.salary
             .avg()
-            .over(EmpSalary.depname)
+            .over(partition_by=EmpSalary.depname)
             .aliased("avg")
         )
         sql, params = EmpSalary.select(
@@ -19,7 +21,7 @@ class TestAvgOverPartitionBy:
             'SELECT "empsalary"."depname",'
             '"empsalary"."empno",'
             '"empsalary"."salary",'
-            'AVG("empsalary"."salary") OVER(PARTITION BY "empsalary"."depname") "avg" '
+            'AVG("empsalary"."salary") OVER (PARTITION BY "empsalary"."depname") "avg" '
             'FROM "public"."empsalary"'
         )
         assert params == ()
@@ -28,9 +30,8 @@ class TestAvgOverPartitionBy:
 class TestRowNumberOverPartitionByOrderBy:
     def test_row_number_over_partition_order_desc_emits_correct_sql(self):
         row_num = (
-            EmpSalary.empno
-            .over(EmpSalary.depname)
-            .order_by(EmpSalary.salary.desc())
+            Rows.number()
+            .over(partition_by=EmpSalary.depname, order_by=EmpSalary.salary.desc())
             .aliased("row_number")
         )
         sql, params = EmpSalary.select(
@@ -41,7 +42,7 @@ class TestRowNumberOverPartitionByOrderBy:
             'SELECT "empsalary"."depname",'
             '"empsalary"."empno",'
             '"empsalary"."salary",'
-            'ROW_NUMBER() OVER(PARTITION BY "empsalary"."depname" ORDER BY "empsalary"."salary" DESC) "row_number" '
+            'ROW_NUMBER() OVER (PARTITION BY "empsalary"."depname" ORDER BY "empsalary"."salary" DESC) "row_number" '
             'FROM "public"."empsalary"'
         )
         assert params == ()
@@ -59,7 +60,7 @@ class TestSumOverEmpty:
 
         assert sql == (
             'SELECT "empsalary"."salary",'
-            'SUM("empsalary"."salary") OVER() "sum" '
+            'SUM("empsalary"."salary") OVER () "sum" '
             'FROM "public"."empsalary"'
         )
         assert params == ()
@@ -70,28 +71,14 @@ class TestSumOverOrderBy:
         running_sum = (
             EmpSalary.salary
             .sum()
-            .over()
-            .order_by(EmpSalary.salary)
+            .over(order_by=EmpSalary.salary)
             .aliased("sum")
         )
         sql, params = EmpSalary.select(EmpSalary.salary, running_sum).build()
 
         assert sql == (
             'SELECT "empsalary"."salary",'
-            'SUM("empsalary"."salary") OVER(ORDER BY "empsalary"."salary") "sum" '
+            'SUM("empsalary"."salary") OVER (ORDER BY "empsalary"."salary") "sum" '
             'FROM "public"."empsalary"'
         )
         assert params == ()
-
-
-class TestWindowSpecImmutability:
-    def test_order_by_returns_new_window_spec(self):
-        base = EmpSalary.salary.sum().over()
-        ordered = base.order_by(EmpSalary.salary)
-        assert base is not ordered
-
-    def test_chaining_does_not_mutate_base(self):
-        base = EmpSalary.salary.avg().over(EmpSalary.depname)
-        base.order_by(EmpSalary.salary)
-        sql, _ = EmpSalary.select(base.aliased("avg")).build()
-        assert "ORDER BY" not in sql

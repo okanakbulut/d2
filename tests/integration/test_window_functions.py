@@ -6,7 +6,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from d2 import AsyncConnection
+from d2 import AsyncConnection, Rows
 from d2 import TableMeta, Table, Field
 
 
@@ -74,7 +74,7 @@ async def test_avg_over_partition_by_depname(pg_conn: Any) -> None:
     avg_by_dept = (
         EmpSalary.salary
         .avg()
-        .over(EmpSalary.depname)
+        .over(partition_by=EmpSalary.depname)
         .aliased("avg")
     )
     q = EmpSalary.select(
@@ -97,9 +97,8 @@ async def test_avg_over_partition_by_depname(pg_conn: Any) -> None:
 async def test_row_number_over_partition_by_depname_order_by_salary_desc(pg_conn: Any) -> None:
     """ROW_NUMBER() OVER (PARTITION BY depname ORDER BY salary DESC) ranks within dept."""
     row_num = (
-        EmpSalary.empno
-        .over(EmpSalary.depname)
-        .order_by(EmpSalary.salary.desc())
+        Rows.number()
+        .over(partition_by=EmpSalary.depname, order_by=EmpSalary.salary.desc())
         .aliased("row_number")
     )
     q = EmpSalary.select(
@@ -149,8 +148,7 @@ async def test_sum_over_order_by_salary_running_total(pg_conn: Any) -> None:
     running_sum = (
         EmpSalary.salary
         .sum()
-        .over()
-        .order_by(EmpSalary.salary)
+        .over(order_by=EmpSalary.salary)
         .aliased("sum")
     )
     q = EmpSalary.select(EmpSalary.salary, running_sum)

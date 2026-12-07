@@ -104,21 +104,6 @@ Executes INSERT, UPDATE, DELETE, or any write query. Returns the asyncpg command
 
 ---
 
-## execute_many
-
-Executes a bulk INSERT (when `is_many=True`, i.e. the `rows=` list form was used):
-
-```python
->>> rows = [
-...     {"username": "alice", "email": "alice@example.com"},
-...     {"username": "bob",   "email": "bob@example.com"},
-... ]
->>> await conn.execute_many(User.insert(rows))  # doctest: +SKIP
-
-```
-
----
-
 ## transaction
 
 Returns the underlying asyncpg transaction context manager:
@@ -131,6 +116,48 @@ Returns the underlying asyncpg transaction context manager:
 ```
 
 If any statement inside raises, the transaction is rolled back automatically.
+
+---
+
+## Session helpers
+
+Small session-level operations that have no table to build a query from:
+
+```python
+>>> await conn.notify("jobs", "42")  # doctest: +SKIP
+>>> async with conn.listen("jobs", on_job):  # doctest: +SKIP
+...     ...
+>>> async with conn.transaction():  # doctest: +SKIP
+...     await conn.advisory_xact_lock("rebuild-index")   # released at commit
+>>> tz = await conn.setting("TimeZone")  # doctest: +SKIP
+>>> xid = await conn.transaction_id()  # doctest: +SKIP
+>>> await conn.table_exists("public.users")  # doctest: +SKIP
+>>> await conn.tables()  # doctest: +SKIP
+>>> await conn.close()  # doctest: +SKIP
+
+```
+
+`transaction_id()` is `None` until the transaction writes; `tables()` returns `schema.table` names.
+
+A serial column's sequence is reached from its field:
+
+```python
+>>> next_id = await conn.fetchval(User.id.sequence().next())  # doctest: +SKIP
+>>> await conn.fetchval(User.id.sequence().reset_to_max())  # doctest: +SKIP
+
+```
+
+`Server` runs database-level statements on a connection of its own, so they never sit inside a transaction:
+
+```python
+>>> from d2 import Server
+>>> server = Server("postgresql://localhost/postgres")
+>>> await server.create_database("app_test", template="app_template")  # doctest: +SKIP
+>>> await server.databases(prefix="app_")  # doctest: +SKIP
+>>> await server.terminate("app_test")  # doctest: +SKIP
+>>> await server.drop_database("app_test", force=True)  # doctest: +SKIP
+
+```
 
 ---
 

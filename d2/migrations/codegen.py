@@ -52,6 +52,7 @@ def render(
     dependencies: list[str],
     forward: list[Operation],
     reverse: list[Operation],
+    replaces: list[str] | None = None,
 ) -> str:
     non_atomic = any(is_non_transactional(op) for op in forward) or any(
         is_non_transactional(op) for op in reverse
@@ -81,6 +82,10 @@ def render(
     lines.append(f'    name = "{name}"')
     dep_items = ", ".join(f'"{d}"' for d in dependencies)
     lines.append(f"    dependencies = [{dep_items}]")
+    if replaces:
+        lines.append("    replaces = [")
+        lines.extend(f'        "{r}",' for r in replaces)
+        lines.append("    ]")
     if non_atomic:
         lines.append("    atomic = False")
     lines.append("    operations = [")
@@ -103,10 +108,11 @@ def make_migration(
     reverse: list[Operation],
     dependencies: list[str],
     label: str | None,
+    replaces: list[str] | None = None,
 ) -> Path:
     """Write a migration `.py` file and return its path."""
     resolved_label = label if label else derive_label(forward)
     name = f"{number:04d}_{resolved_label}"
     path = migrations_dir / f"{name}.py"
-    path.write_text(render(name, dependencies, forward, reverse))
+    path.write_text(render(name, dependencies, forward, reverse, replaces))
     return path

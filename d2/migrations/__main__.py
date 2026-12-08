@@ -1,4 +1,4 @@
-"""Migrations CLI: `python -m d2.migrations {make,apply,check}`."""
+"""Migrations CLI: `python -m d2.migrations {make,squash,check,apply,rollback}`."""
 
 
 import argparse
@@ -7,11 +7,17 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import msgspec
+
 from .codegen import make_migration
 from .config import D2Config, load_config
 from .discovery import existing_migration_files, models_for, next_number
+from .draft import diff_states
 from .lint import check_atomic_mismatch, check_run_sql_ddl
+from .operations import CreateIndex, DropIndex, Operation, RunPython, RunSQL
 from .pipeline import SchemaPipeline
+from .replay import live_migrations, replay_migrations
+from .state import SchemaState
 
 
 def compute_pipeline(cfg: D2Config) -> SchemaPipeline:
@@ -40,6 +46,44 @@ def cmd_make(*, cwd: Path, migrations_dir: str | None = None, models: str | None
         label=label,
     )
     print(f"Wrote {path}")
+    return 0
+
+
+def _plain(op: Operation) -> Operation:
+    """``op`` without CONCURRENTLY: a squash builds its indexes on empty tables, in its one transaction."""
+    if isinstance(op, (CreateIndex, DropIndex)) and op.concurrent:
+        return msgspec.structs.replace(op, concurrent=False)
+    return op
+
+
+def cmd_squash(*, cwd: Path, migrations_dir: str | None = None, models: str | None = None, label: str | None = None) -> int:
+    """Write one migration building, from nothing, the schema the chain builds, replacing every migration of it.
+
+    Data operations (RunSQL, RunPython) are not carried over: each is named, for the author to add to the
+    squash what must survive.
+    """
+    cfg = load_config(cwd, migrations_dir_override=migrations_dir, models_override=models)
+    files = existing_migration_files(cfg.migrations_dir)
+    live = live_migrations(files)
+    if not live:
+        print("No migrations to squash.")
+        return 1
+
+    forward, reverse = diff_states(SchemaState(), replay_migrations(files))
+    path = make_migration(
+        migrations_dir=cfg.migrations_dir,
+        number=next_number(cfg.migrations_dir),
+        forward=[_plain(op) for op in forward],
+        reverse=[_plain(op) for op in reverse],
+        dependencies=[],
+        label=label or "squash",
+        replaces=[p.stem for p, _ in live],
+    )
+    print(f"Wrote {path}")
+    for p, mig_cls in live:
+        for op in mig_cls.operations:
+            if isinstance(op, (RunSQL, RunPython)):
+                print(f"{p}:1: {type(op).__name__} not carried over into {path.stem}")
     return 0
 
 
@@ -121,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models", default=None)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("make")
+    squash_p = sub.add_parser("squash")
+    squash_p.add_argument("--label", default=None)
     sub.add_parser("check")
     apply_p = sub.add_parser("apply")
     apply_p.add_argument("--dsn", required=True)
@@ -135,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "make":
         return cmd_make(cwd=cwd, migrations_dir=args.migrations_dir, models=args.models)
+    if args.cmd == "squash":
+        return cmd_squash(cwd=cwd, migrations_dir=args.migrations_dir, models=args.models, label=args.label)
     if args.cmd == "check":
         return cmd_check(cwd=cwd, migrations_dir=args.migrations_dir, models=args.models)
     if args.cmd == "apply":

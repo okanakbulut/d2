@@ -34,6 +34,26 @@ python -m d2.migrations make \
 
 If there are no schema changes, the command exits without writing a file.
 
+### squash
+
+Write one migration that builds, from an empty database, the schema the whole chain builds, and that `replaces` every migration of it.
+
+```bash
+python -m d2.migrations squash \
+  [--migrations-dir ./migrations] \
+  [--label squash]
+```
+
+Data operations (`RunSQL`, `RunPython`) are not carried over. The command names each one, so the rows that must exist on a fresh database (reference data, say) can be added to the squash by hand.
+
+The squash and the files it replaces can coexist: `make`, `check` and `apply` skip a replaced file while its squash exists. On `apply`:
+
+- a database that applied **none** of the replaced migrations runs the squash;
+- a database that applied **all** of them records the squash in their place, without running it;
+- a database that applied **some** of them is refused, naming the ones missing.
+
+Once every database has applied the squash, delete the replaced files and the `replaces` list.
+
 ### check
 
 Validate existing migration files (lint checks) and report schema drift without writing anything.
@@ -121,6 +141,7 @@ True
 | `reverse_operations` | `list[Operation] \| None` | Reverse operations; `None` means rollback is blocked |
 | `dependencies` | `list[str]` | Names of migrations that must be applied first |
 | `atomic` | `bool` | Wrap in a transaction (default `True`) |
+| `replaces` | `list[str]` | Migrations this one stands for (written by `squash`) |
 
 Set `atomic = False` when operations cannot run inside a transaction — for example `CREATE INDEX CONCURRENTLY`.
 

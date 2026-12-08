@@ -13,7 +13,7 @@ from d2.driver import Driver
 
 from . import Migration
 from .operations import CreateIndex, DropIndex, Operation, RunPython, RunSQL
-from .replay import load_migration
+from .replay import live_migrations
 
 
 def _split_sql_statements(sql: str) -> list[str]:
@@ -41,11 +41,8 @@ class MigrationRunner:
         self._migrations_table = migrations_table
 
     def _discover(self) -> list[tuple[str, type[Migration]]]:
-        files = sorted(
-            p for p in self._migrations_dir.glob("*.py")
-            if not p.name.startswith("_")
-        )
-        return [(p.stem, load_migration(p)) for p in files]
+        files = [p for p in self._migrations_dir.glob("*.py") if not p.name.startswith("_")]
+        return [(p.stem, mig_cls) for p, mig_cls in live_migrations(files)]
 
     async def _ensure_tracking_table(self) -> None:
         await self._conn.execute(_CREATE_TRACKING_TABLE)
@@ -69,10 +66,30 @@ class MigrationRunner:
         for name, mig_cls in self._discover():
             if name in applied:
                 continue
-            await self._apply_one(name, mig_cls)
+            done = [r for r in mig_cls.replaces if r in applied]
+            if done and len(done) == len(mig_cls.replaces):
+                await self._adopt(name, mig_cls.replaces)
+            elif done:
+                missing = [r for r in mig_cls.replaces if r not in applied]
+                raise RuntimeError(
+                    f"cannot apply {name!r}: this database applied part of what it replaces; "
+                    f"apply {', '.join(missing)} with the files that hold them first"
+                )
+            else:
+                await self._apply_one(name, mig_cls)
             newly_applied.append(name)
 
         return newly_applied
+
+    async def _adopt(self, name: str, replaces: list[str]) -> None:
+        """Record a squash in place of the migrations it replaces, all applied, without running it."""
+        async with self._conn.transaction():
+            await self._conn.execute(
+                f"DELETE FROM {self._migrations_table} WHERE name = ANY($1)", replaces
+            )
+            await self._conn.execute(
+                f"INSERT INTO {self._migrations_table} (name) VALUES ($1)", name
+            )
 
     async def _apply_one(self, name: str, mig_cls: type[Migration]) -> None:
         if mig_cls.atomic:

@@ -12,7 +12,11 @@ class Migration:
     """Base class for migration files.
 
     Subclasses set `name`, `operations`, and optionally override `atomic`,
-    `dependencies`, `reverse_operations`.
+    `dependencies`, `reverse_operations`, `replaces`.
+
+    A migration with `replaces` (written by `squash`) stands for the named
+    migrations: it runs where none of them is applied, is recorded in their
+    place where all of them are, and their files are skipped while it exists.
     """
 
     name: ClassVar[str] = ""
@@ -20,6 +24,7 @@ class Migration:
     reverse_operations: ClassVar[list["Operation"] | None] = None
     dependencies: ClassVar[list[str]] = []
     atomic: ClassVar[bool] = True
+    replaces: ClassVar[list[str]] = []
 
 
 __all__ = ["Migration", "SchemaPipeline"]

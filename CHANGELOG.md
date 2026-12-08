@@ -1,3 +1,9 @@
+## v0.14.0 (2026-12-08)
+
+### Feat
+
+- squash a migration chain into one replacing it
+
 ## v0.13.0 (2026-12-07)
 
 ### Feat

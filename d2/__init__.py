@@ -20,6 +20,7 @@ from .schema import (
 from .query import With
 from .expr import Case, Clock, Expr, Json, Rows, Unnest, Value
 from .dialect import Dialect, PostgresDialect
+from .vector import Precision, Vector
 __all__ = [
     "Json",
     "Rows",
@@ -49,6 +50,8 @@ __all__ = [
     "Clock",
     "Expr",
     "Value",
+    "Precision",
+    "Vector",
     "excluded",
     "Dialect",
     "PostgresDialect",

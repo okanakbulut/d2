@@ -79,6 +79,37 @@ Use `field()` as the class-level default to attach metadata that annotations alo
 | `name` | `str \| None` | Override the column name in the database |
 | `unique` | `bool` | Add a UNIQUE constraint |
 | `index` | `bool` | Create an index on this column |
+| `dimensions` | `int \| None` | The size of a `Vector` column, which needs one |
+| `precision` | `Precision \| None` | How a `Vector` column holds each number: `Precision.FULL` (the default) or `Precision.HALF` |
+
+## Vector columns
+
+`Vector` is a [pgvector](https://github.com/pgvector/pgvector) column, for embeddings. Name the extension in `TableMeta`, and the vector's size in `field()`:
+
+```python
+>>> from d2 import Vector
+>>> class Passage(Table):
+...     __meta__ = TableMeta(extensions=("vector",))
+...     id:        PrimaryKey[int] = field(default=db.serial())
+...     embedding: Field[Vector]   = field(dimensions=1024)
+...
+
+```
+
+The migration creates the extension and a `VECTOR(1024)` column. pgvector is not a trusted extension: where the migrating role is not a superuser, one has to create it in the database first, and the migration then finds it there.
+
+`precision=Precision.HALF` makes it a `HALFVEC(1024)`: 2 bytes a number in place of 4, with values rounded to match. Embeddings usually lose nothing that changes a search; compare on your own before choosing.
+
+```python
+>>> from d2 import Precision
+>>> class SmallPassage(Table):
+...     id:        PrimaryKey[int] = field(default=db.serial())
+...     embedding: Field[Vector]   = field(dimensions=1024, precision=Precision.HALF)
+...
+
+```
+
+A value is a `Vector` of any numbers, and comes back as one: `Vector([0.1, 0.2])`. See [distances](advanced-queries.md#vector-distance) for searching.
 
 ## TableMeta
 

@@ -14,6 +14,7 @@ from uuid import UUID
 import pypika
 
 from ..model import is_json_struct, names_a_struct
+from ..vector import Precision, Vector
 from .naming import auto_fk_name, auto_index_name, auto_unique_name
 from .operations import CreateTable
 from .state import (
@@ -39,6 +40,8 @@ class _FieldDef(Protocol):
     references: type | None
     on_delete: Any  # ReferentialAction | None
     on_update: Any  # ReferentialAction | None
+    dimensions: int | None
+    precision: Precision | None
 
 
 class _FieldProxy(Protocol):
@@ -84,6 +87,7 @@ PY_TO_SQL: dict[type, str] = {
     dict: "JSONB",
     list: "JSONB",
     bytes: "BYTEA",
+    Vector: "VECTOR",
 }
 
 
@@ -122,6 +126,8 @@ def column_spec_for_field(field: _FieldProxy) -> ColumnState:
         # ColumnState.__post_init__ normalizes BIGSERIAL → BIGINT + has_sequence_default=True
         return ColumnState(type="BIGSERIAL", nullable=False, primary_key=is_pk)
     sql_type = sql_type_for(field.python_type)
+    if fd.dimensions is not None:
+        sql_type = f"{(fd.precision or Precision.FULL).sql_type}({fd.dimensions})"
     default = fd.default.sql if fd.default is not None else None
     return ColumnState(
         type=sql_type,

@@ -20,6 +20,7 @@ import pypika.terms
 from pypika.utils import format_alias_sql
 
 from .dialect import Dialect
+from .vector import Precision, Vector
 
 if TYPE_CHECKING:
     from .filter import Filter
@@ -42,6 +43,7 @@ _SQL_TYPES: dict[Any, str] = {
     bytes: "BYTEA",
     dict: "JSONB",
     list: "JSONB",
+    Vector: "VECTOR",
 }
 
 
@@ -64,7 +66,12 @@ def sql_type_of(python_type: Any) -> str | None:
 
 
 def bind(value: Any, params: list[Any], dialect: Dialect) -> pypika.terms.Term:
-    """Bind ``value`` as the next parameter. A timedelta is cast to INTERVAL: Postgres can't infer it."""
+    """Bind ``value`` as the next parameter. A timedelta is cast to INTERVAL: Postgres can't infer it.
+
+    A Vector travels as its text.
+    """
+    if isinstance(value, Vector):
+        return VectorValue(value, Precision.FULL).to_term(params, dialect)
     params.append(value)
     term: pypika.terms.Term = pypika.terms.Parameter(dialect.placeholder(len(params)))
     if isinstance(value, datetime.timedelta):
@@ -259,6 +266,12 @@ class Expr(msgspec.Struct, Generic[T], frozen=True, eq=False):
         if name is None:
             raise TypeError(f"no SQL type for {to!r}")
         return Cast(self, name, to)
+
+    # -- vectors --------------------------------------------------------------
+
+    def cosine_distance(self, other: "Vector | Expr[Any]") -> "Expr[float]":
+        """``e <=> other``: 0 for two vectors of one direction, 1 at a right angle, 2 for opposite ones."""
+        return CosineDistance(self, other)
 
     # -- jsonb ----------------------------------------------------------------
 
@@ -628,6 +641,41 @@ class _Test(_Op, pypika.terms.Criterion):
     """An :class:`_Op` that is true or false, so it filters and negates."""
 
 
+class _Bracketed(_Op):
+    """An :class:`_Op` in brackets: arithmetic around it binds tighter than an extension's operator."""
+
+    def get_sql(self, **kwargs: Any) -> str:
+        with_alias = kwargs.pop("with_alias", False)
+        sql = f"({super().get_sql(**kwargs)})"
+        return format_alias_sql(sql, self.alias, quote_char=kwargs.get("quote_char")) if with_alias else sql
+
+
+class VectorValue(Expr[Vector], frozen=True, eq=False):
+    """A Vector as a value of a column of ``precision``."""
+
+    value: Vector
+    precision: Precision
+
+    @property
+    def python_type(self) -> Any:
+        return Vector
+
+    def to_term(self, params: list[Any], dialect: Dialect) -> Any:
+        return pypika.functions.Cast(bind(str(self.value), params, dialect), self.precision.sql_type)
+
+
+class CosineDistance(Expr[float], frozen=True, eq=False):
+    left: Expr[Any]
+    right: Any
+
+    @property
+    def python_type(self) -> Any:
+        return float
+
+    def to_term(self, params: list[Any], dialect: Dialect) -> Any:
+        return _Bracketed(self.left.to_term(params, dialect), "<=>", term_of(self.right, params, dialect))
+
+
 def _key_term(key: Any, params: list[Any], dialect: Dialect) -> Any:
     # A text key is the only reading of an untyped parameter; an index has to say it is one.
     if isinstance(key, int) and not isinstance(key, bool):
@@ -947,7 +995,10 @@ class TypedArray(Expr[Any], frozen=True, eq=False):
             # As JSON text: a driver reads a list inside the list as another array dimension, not one JSON array.
             text = [None if v is None else msgspec.json.encode(v).decode() for v in self.values]
             return pypika.functions.Cast(pypika.functions.Cast(bind(text, params, dialect), "TEXT[]"), "JSONB[]")
-        return pypika.functions.Cast(bind(self.values, params, dialect), f"{self.sql_type}[]")
+        values = self.values
+        if self.sql_type in {p.sql_type for p in Precision}:
+            values = [None if v is None else str(v) for v in values]
+        return pypika.functions.Cast(bind(values, params, dialect), f"{self.sql_type}[]")
 
 
 def _non_null(python_type: Any) -> Any:

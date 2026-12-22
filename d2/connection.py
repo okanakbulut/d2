@@ -8,6 +8,7 @@ import msgspec
 
 from .dialect import Dialect, PostgresDialect
 from .driver import Driver
+from .vector import Vector
 
 T = TypeVar("T")
 
@@ -42,11 +43,11 @@ class AsyncConnection:
         if typing.get_origin(result_type) is list:
             item_type = typing.get_args(result_type)[0]
             rows = await self._conn.fetch(sql, *params)
-            return [msgspec.convert(dict(row), item_type) for row in rows]
+            return [msgspec.convert(dict(row), item_type, dec_hook=_read) for row in rows]
         row = await self._conn.fetchrow(sql, *params)
         if row is None:
             return None
-        return msgspec.convert(dict(row), result_type)
+        return msgspec.convert(dict(row), result_type, dec_hook=_read)
 
     async def fetchval(self, qb: AnyQuery) -> Any:
         await self._ensure_json_codec()
@@ -138,6 +139,11 @@ class AsyncConnection:
 
     def raw_transaction(self) -> Any:
         return self._conn.transaction()
+
+
+def _read(kind: type[Any], value: Any) -> Any:
+    """A type msgspec does not know, from what the driver gave; msgspec refuses one that is still not of it."""
+    return Vector.parse(value) if kind is Vector and isinstance(value, str) else value
 
 
 def _serial(column: Any) -> tuple[str, str]:

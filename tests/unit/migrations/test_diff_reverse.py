@@ -185,6 +185,17 @@ def test_create_extension_and_schema_reverse():
     assert reverse == [DropExtension(name="pgcrypto"), DropSchema(name="audit", cascade=False)]
 
 
+def test_an_extension_and_a_schema_are_dropped_after_the_table_that_needs_them():
+    empty = SchemaState(tables={}, extensions=set(), schemas=set())
+    table = TableState(columns={"v": ColumnState(type="VECTOR(3)", nullable=False)}, schema="ai")
+    full = SchemaState(tables={"items": table}, extensions={"vector"}, schemas={"ai"})
+
+    drops = [DropTable(table="items", schema="ai"), DropExtension(name="vector"), DropSchema(name="ai", cascade=False)]
+
+    assert diff_states(empty, full)[1] == drops
+    assert diff_states(full, empty)[0] == drops
+
+
 def test_create_view_reverses_to_drop_view():
     current = _state()
     target = _state(views={"v": ViewState(definition="SELECT 1", columns=(), schema=None)})

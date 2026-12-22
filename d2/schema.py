@@ -12,10 +12,11 @@ import pypika.queries
 import pypika.terms
 from pypika.utils import format_alias_sql, format_quotes
 
-from .expr import Expr, Rows, RowJson, Sorted
+from .expr import CosineDistance, Expr, Rows, RowJson, Sorted, VectorValue
 from .filter import Filter, AnyFilter
 from .model import FieldDef, TableMeta, INFER, is_json_struct
 from .dialect import Dialect, PostgresDialect
+from .vector import Precision, Vector
 if typing.TYPE_CHECKING:
     from .admin import Sequence
 from .query import Exists, InsertQuery, UpdateQuery, DeleteQuery, JoinClause, ScalarSubquery
@@ -134,6 +135,9 @@ class Field(Expr[T], frozen=True, eq=False):
             self.column_name, self.python_type, self.field_def,
             self.pika_field.as_(alias),
         )
+
+    def cosine_distance(self, other: "Vector | Expr[Any]") -> "Expr[float]":
+        return CosineDistance(self, _typed(self, other))
 
     def count(self, distinct: bool = False) -> "Field[int]":
         term = pypika.functions.Count(self.pika_field)
@@ -274,6 +278,15 @@ _FIELD_FLAGS: dict[type, dict[str, bool]] = {
 }
 
 
+def _precision(column: Any) -> Precision:
+    return column.field_def.precision or Precision.FULL
+
+
+def _typed(column: Any, value: Any) -> Any:
+    """A Vector as a value of ``column``'s precision; anything else as it is."""
+    return VectorValue(value, _precision(column)) if isinstance(value, Vector) and isinstance(column, Field) else value
+
+
 def primary_key_field(model: type) -> "Field[Any] | None":
     """The model's PrimaryKey proxy, or None when it declares no primary key."""
     fields = cast("tuple[Field[Any], ...]", getattr(model, "__fields__", ()))
@@ -360,6 +373,15 @@ def _parse_fields(model: type) -> list[tuple[str, type, FieldDef, type[Field[Any
             if fd_default.index:
                 index = True
 
+        dimensions = fd_default.dimensions if fd_default is not None else None
+        precision = fd_default.precision if fd_default is not None else None
+        if python_type is Vector and (dimensions is None or dimensions < 1):
+            raise TypeError(f"{model.__name__}.{attr_name} is a Vector: say its size with field(dimensions=...), 1 or more")
+        if python_type is not Vector and dimensions is not None:
+            raise TypeError(f"{model.__name__}.{attr_name} is not a Vector, so it has no dimensions")
+        if python_type is not Vector and precision is not None:
+            raise TypeError(f"{model.__name__}.{attr_name} is not a Vector, so it has no precision")
+
         fd = FieldDef(
             default=fd_default.default if fd_default is not None else None,
             unique=unique,
@@ -369,6 +391,8 @@ def _parse_fields(model: type) -> list[tuple[str, type, FieldDef, type[Field[Any
             references=references,
             on_delete=fd_default.on_delete if fd_default is not None else None,
             on_update=fd_default.on_update if fd_default is not None else None,
+            dimensions=dimensions,
+            precision=precision,
         )
         result.append((attr_name, python_type, fd, field_cls))
 
@@ -1064,9 +1088,14 @@ class Writable(Entity):
             first_cols = set(rows[0].keys())
             if any(set(r.keys()) != first_cols for r in rows[1:]):
                 raise ValueError("all rows must have a consistent set of columns")
-            types = tuple(sql_type_for(getattr(cls, col).python_type) for col in rows[0])
+            types = tuple(
+                _precision(getattr(cls, col)).sql_type if getattr(cls, col).python_type is Vector
+                else sql_type_for(getattr(cls, col).python_type)
+                for col in rows[0]
+            )
             return InsertQuery(source=cls.__table__, rows=tuple(dict(r) for r in rows), column_types=types, is_many=True, entity=cls)
-        return InsertQuery(source=cls.__table__, rows=(kwargs,), is_many=False, entity=cls)
+        row = {col: _typed(getattr(cls, col, None), value) for col, value in kwargs.items()}
+        return InsertQuery(source=cls.__table__, rows=(row,), is_many=False, entity=cls)
 
     @classmethod
     def insert_from(cls, query: Any, columns: "list[Field[Any]] | None" = None) -> InsertQuery:
@@ -1082,7 +1111,7 @@ class Writable(Entity):
     def update(cls, **assignments: Any) -> UpdateQuery:
         from .query import UpdateQuery
         col_assignments = tuple(
-            (getattr(cls, attr).column_name, value)
+            (getattr(cls, attr).column_name, _typed(getattr(cls, attr), value))
             for attr, value in assignments.items()
         )
         return UpdateQuery(source=cls.__table__, assignments=col_assignments, entity=cls)

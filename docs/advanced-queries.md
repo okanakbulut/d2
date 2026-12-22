@@ -291,6 +291,23 @@ A window is an expression like any other: `Rows.number().over(order_by=EmpSalary
 
 ---
 
+## Vector distance
+
+`.cosine_distance(other)` is pgvector's `<=>` between a [vector column](schema.md#vector-columns) and a `Vector`, or another vector column. The nearest come first:
+
+```python
+>>> from d2 import Vector
+>>> class Passage(Table):
+...     id:        PrimaryKey[int] = field(default=db.serial())
+...     embedding: Field[Vector]   = field(dimensions=2)
+>>> near = Passage.embedding.cosine_distance(Vector([1, 0]))
+>>> Passage.select(Passage.id).order_by(near).limit(10).build()
+('SELECT "passage"."id" FROM "public"."passage" ORDER BY ("passage"."embedding"<=>CAST($1 AS VECTOR)) ASC LIMIT 10', ('[1,0]',))
+
+```
+
+---
+
 ## aliased() on queries
 
 `.aliased()` serves two purposes depending on context:

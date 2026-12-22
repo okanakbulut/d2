@@ -6,6 +6,7 @@ from typing import Any
 import msgspec
 
 from .db import DbExpr, ReferentialAction
+from .vector import Precision
 
 # Sentinel: "infer schema from module path" — the default when schema is not explicit.
 # schema=None means "no schema prefix" (public); schema=INFER means "derive from module".
@@ -48,6 +49,8 @@ class FieldDef(msgspec.Struct, frozen=True):
     references: type | None = None  # populated by _parse_fields for ForeignKey[Model]
     on_delete: ReferentialAction | None = None
     on_update: ReferentialAction | None = None
+    dimensions: int | None = None  # a Vector column's size
+    precision: Precision | None = None  # a Vector column's; None is full
 
 
 def field(
@@ -58,6 +61,8 @@ def field(
     name: str | None = None,
     unique: bool = False,
     index: bool = False,
+    dimensions: int | None = None,
+    precision: Precision | None = None,
 ) -> Any:
     return FieldDef(
         default=default,
@@ -66,6 +71,8 @@ def field(
         name=name,
         unique=unique,
         index=index,
+        dimensions=dimensions,
+        precision=precision,
     )
 
 

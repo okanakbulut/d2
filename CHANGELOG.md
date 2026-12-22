@@ -1,3 +1,9 @@
+## v0.15.0 (2026-12-22)
+
+### Feat
+
+- vector columns, stored whole or in half precision, ordered by cosine distance
+
 ## v0.14.0 (2026-12-08)
 
 ### Feat
